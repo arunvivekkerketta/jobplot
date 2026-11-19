@@ -173,6 +173,55 @@ test("gate 20c: approving another account's application never reaches the browse
   expect(await submitCount()).toBe(postsBefore);
 });
 
+test("gate 20g: a signed-in account ticks its own schedule, never another tenant's", async ({
+  browser,
+  page,
+}) => {
+  await signIn(page, "admin@jobpilot.local", "jobpilot-admin");
+  // Reading the status creates the owner's settings row, so a sweep would have a
+  // second, opted-in-or-not account to consider. That is what makes the scoped
+  // count below able to fail.
+  expect((await page.request.get("/api/autopilot")).status()).toBe(200);
+
+  const second = await browser.newContext();
+  try {
+    const secondPage = await second.newPage();
+    await signInAsSecondTenant(secondPage);
+    expect((await secondPage.request.get("/api/autopilot")).status()).toBe(200);
+
+    const tick = await secondPage.request.post("/api/autopilot", { data: { action: "tick" } });
+    expect(tick.status(), await tick.text()).toBe(200);
+    const report = (await tick.json()) as {
+      scope: string;
+      considered: number;
+      due: number;
+      users: Array<{ userId: string }>;
+    };
+
+    // This tenant is COPILOT with no unlocked portal, so its own tick has nothing
+    // to run — and it can only see one account's settings to begin with.
+    expect(report.scope).toBe("user");
+    expect(report.considered).toBe(1);
+    expect(report.due).toBe(0);
+    expect(report.users).toEqual([]);
+
+    // Asking for the sweep without the secret is refused, not silently scoped: an
+    // attacker cannot tell a wrong secret from a missing one and never gets a
+    // cross-account report back.
+    const forged = await secondPage.request.post("/api/autopilot", {
+      data: { action: "tick" },
+      headers: { "x-cron-secret": "not-the-configured-secret" },
+    });
+    expect(forged.status(), await forged.text()).toBe(403);
+  } finally {
+    await second.close();
+  }
+
+  // The owner is still there and its own schedule is unaffected by the other tick.
+  const ownerStatus = await page.request.get("/api/autopilot");
+  expect(ownerStatus.status()).toBe(200);
+});
+
 test("gate 20d/20e/20f: another account's document, resume version and run are 404 over HTTP", async ({
   browser,
   page,

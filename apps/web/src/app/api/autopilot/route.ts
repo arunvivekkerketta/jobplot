@@ -15,6 +15,7 @@ import {
   updatePortal,
 } from "@jobpilot/autopilot";
 import { requireUserRequest } from "@/lib/guard";
+import { isCronRequest, readCronSecret } from "@/lib/cron-secret";
 
 export const dynamic = "force-dynamic";
 
@@ -90,8 +91,17 @@ export async function POST(req: Request) {
   }
 
   if (parsed.data.action === "tick") {
+    // A signed-in account ticks its own schedule and nobody else's. The sweep over
+    // every opted-in account belongs to the worker; over HTTP it needs the cron
+    // secret. A presented header that does not verify is refused outright rather
+    // than quietly downgraded to a scoped tick (gate 20g).
+    const presented = readCronSecret(req);
+    if (presented !== null && !isCronRequest(req)) {
+      return NextResponse.json({ error: "Invalid cron secret" }, { status: 403 });
+    }
+
     try {
-      const report = await runScheduledTick();
+      const report = await runScheduledTick(presented === null ? { userId } : {});
       return NextResponse.json(report, { headers: { "Cache-Control": "no-store" } });
     } catch (error) {
       if (error instanceof BrowserUnavailableError) {

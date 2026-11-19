@@ -856,7 +856,14 @@ export interface ScheduledUserResult {
   error?: string;
 }
 
+/**
+ * Who a tick was allowed to touch. `"user"` is a tick asked for by a signed-in
+ * account and covers only that account; `"all"` is the cron sweep.
+ */
+export type ScheduledScope = "all" | "user";
+
 export interface ScheduledRunReport {
+  scope: ScheduledScope;
   considered: number;
   due: number;
   submitted: number;
@@ -879,10 +886,15 @@ export interface ScheduledRunDeps {
  */
 export async function runScheduledAutopilot(
   deps: ScheduledRunDeps,
-  options: { limitPerUser?: number; now?: Date } = {},
+  options: { limitPerUser?: number; now?: Date; userId?: string } = {},
 ): Promise<ScheduledRunReport> {
   const limit = options.limitPerUser ?? SCHEDULED_MAX_PER_USER;
-  const all = await deps.listSettings();
+  const scope: ScheduledScope = options.userId ? "user" : "all";
+  // Filtering here as well as in the query keeps the invariant with the scheduler
+  // itself: no dependency wiring can turn a user's tick into a sweep (gate 20g).
+  const all = (await deps.listSettings()).filter(
+    (settings) => options.userId === undefined || settings.userId === options.userId,
+  );
   const due = all.filter(isScheduledCandidate);
   const users: ScheduledUserResult[] = [];
   let submitted = 0;
@@ -911,6 +923,8 @@ export async function runScheduledAutopilot(
   }
 
   await deps.audit({
+    scope,
+    ...(options.userId ? { userId: options.userId } : {}),
     considered: all.length,
     due: due.length,
     submitted,
@@ -919,22 +933,29 @@ export async function runScheduledAutopilot(
     at: (options.now ?? new Date()).toISOString(),
   });
 
-  return { considered: all.length, due: due.length, submitted, users };
+  return { scope, considered: all.length, due: due.length, submitted, users };
 }
 
-/** Production wiring: real settings rows, the real run path, the real audit log. */
+/**
+ * Production wiring: real settings rows, the real run path, the real audit log.
+ *
+ * Without `userId` this is the cron sweep over every opted-in account. With it,
+ * the tick is that one account's own schedule — the shape the web endpoint uses,
+ * so signing in never buys a caller another tenant's run (gate 20g).
+ */
 export async function runScheduledTick(
-  options: { limitPerUser?: number; now?: Date } = {},
+  options: { limitPerUser?: number; now?: Date; userId?: string } = {},
 ): Promise<ScheduledRunReport> {
   return runScheduledAutopilot(
     {
-      listSettings: () => listSchedulingSettings(),
+      listSettings: () => listSchedulingSettings({ userId: options.userId }),
       runForUser: (userId, limit) => runAutopilotNow(userId, { limit }),
       audit: (payload) =>
         writeAudit({
           actor: "SYSTEM",
           action: "autopilot.tick",
           entityType: "Settings",
+          ...(options.userId ? { entityId: options.userId } : {}),
           payload,
         }),
     },

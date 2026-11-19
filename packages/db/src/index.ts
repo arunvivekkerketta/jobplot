@@ -1119,8 +1119,14 @@ export async function setPortalPolicy(input: {
 /**
  * Settings rows for the Auto-Pilot scheduler. `perPortalMode` is returned raw so
  * the caller's pure predicate decides who is due (gate 8.2).
+ *
+ * `userId` narrows the read to one account in the query itself: a tick asked for
+ * by a signed-in user must never even load another tenant's settings, so the
+ * scope cannot be lost by filtering afterwards (gate 20g).
  */
-export async function listSchedulingSettings(): Promise<
+export async function listSchedulingSettings(
+  options: { userId?: string } = {},
+): Promise<
   Array<{
     userId: string;
     mode: string;
@@ -1130,6 +1136,7 @@ export async function listSchedulingSettings(): Promise<
   }>
 > {
   return prisma.settings.findMany({
+    where: options.userId ? { userId: options.userId } : {},
     select: {
       userId: true,
       mode: true,

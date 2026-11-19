@@ -3056,3 +3056,70 @@ $ pnpm --filter @jobpilot/db exec vitest run → 35 passed (35)
   it without touching a portal. The gate only needs a real run id.
 - The three cases share one spec file with Phase 29's, so `-g "gate 20d"` selects them for the mutation
   controls; a full suite run is not repeated for a test-only change.
+
+## Phase 32 — the tick endpoint cannot schedule another tenant's run
+
+`POST /api/autopilot {action:"tick"}` ran `runScheduledTick()` — the cron sweep over
+`listSchedulingSettings()`, every account — for any signed-in caller. One account could therefore spend
+another account's daily cap, open its browser, or exhaust its stop-gate window. The endpoint now ticks the
+caller's schedule only; the sweep is the worker's, or a caller that proves it holds `AUTOPILOT_CRON_SECRET`
+in an `x-cron-secret` header. A presented secret that does not verify is refused with `403` rather than
+downgraded to a scoped tick, so a wrong secret and a missing one are not the same request.
+
+The scope is enforced twice: `listSchedulingSettings({userId})` narrows the `findMany` in SQL, and
+`runScheduledAutopilot` filters whatever a dependency hands it, so wrong wiring in a future scheduler
+cannot reopen the hole.
+
+| Gate | Invariant | Proof | State |
+| --- | --- | --- | --- |
+| 20g | A signed-in account's tick considers only its own settings row | second tenant's tick → `200 {scope:"user", considered:1, due:0, users:[]}` while the owner's row exists | phase11 gate 20g test | [MET] |
+| 20h | Requesting the sweep without the secret is refused | second tenant `x-cron-secret: not-the-configured-secret` → `403 {"error":"Invalid cron secret"}` | phase11 gate 20g test | [MET] |
+| 20i | The scoping bites | route calls `runScheduledTick()` unscoped → `Expected: "user", Received: "all"` | mutation control, reverted | [MET] |
+| 20j | The secret check bites | guard replaced with `if (false)` → forged header gets the sweep itself: `{"scope":"all","considered":2,…}`, `Expected: 403, Received: 200` | mutation control, reverted | [MET] |
+| 8.1–8.4 | The existing scheduled-tick gates still hold | phase8 gate 8.1–8.4 → `1 passed (59.9s)` | e2e | [MET] |
+
+Because `considered` is `1` for a scoped tick and `2` for a sweep in the same fixture, the assertion is a
+real count, not a shape check: mutation 20j is the sweep's own report escaping to the second tenant.
+
+### Evidence
+
+```
+$ pnpm --filter @jobpilot/web exec playwright test tests/e2e/phase11-scoping.spec.ts --reporter=line -g "gate 20g"
+  1 passed (17.1s)
+
+$ mutation control — tick ignores the caller
+    Error: expect(received).toBe(expected) // Object.is equality
+    Expected: "user"
+    Received: "all"
+    > 203 |     expect(report.scope).toBe("user");
+
+$ mutation control — forged cron secret accepted
+    Error: {"scope":"all","considered":2,"due":0,"submitted":0,"users":[]}
+    Expected: 403
+    Received: 200
+    > 215 |     expect(forged.status(), await forged.text()).toBe(403);
+
+$ pnpm --filter @jobpilot/web exec playwright test tests/e2e/phase11-scoping.spec.ts --reporter=line
+  4 passed (36.3s)
+
+$ pnpm --filter @jobpilot/web exec playwright test tests/e2e/phase8.spec.ts --reporter=line -g "gate 8.1-8.4"
+  1 passed (59.9s)
+
+$ pnpm --filter @jobpilot/autopilot exec vitest run → 21 passed | 1 skipped (22)
+$ pnpm --filter @jobpilot/db exec vitest run → 35 passed (35)
+$ pnpm lint → 0    pnpm typecheck → 0
+```
+
+### Deviations and limits
+
+- `AUTOPILOT_CRON_SECRET` is optional and unset in the e2e environment, so the secret path is proved by
+  refusal only: no test presents the matching value, because that would need the secret written into the
+  test environment. The sweep path itself is exercised by the worker's `runScheduledTick()` with no scope
+  and by the `scope:"all"` unit case.
+- The second tenant used for gate 20g is seeded as `COPILOT` with no unlocked portal, so its scoped tick
+  has `due: 0` and never launches a browser. That is deliberate: the gate counts settings rows, and an
+  owner who happens to be due from another spec would otherwise make the test slow and stateful.
+- The owner's settings row is created by a `GET /api/autopilot` before the second tenant ticks, which is
+  what makes an unscoped sweep report `considered: 2` instead of accidentally also seeing one row.
+- `apps/web/src/lib/cron-secret.ts` compares SHA-256 digests with `timingSafeEqual`, so the comparison is
+  constant time and does not leak the secret's length.

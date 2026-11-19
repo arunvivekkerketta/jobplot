@@ -89,6 +89,52 @@ describe("gate 8.3: one tick runs the due users and audits the summary", () => {
     expect(audit.mock.calls[0]?.[0]).toMatchObject({ errors: 1 });
   });
 
+  it("a tick that names an account never considers another one", async () => {
+    const runForUser = vi.fn(async () => ({
+      queued: 0,
+      submitted: 0,
+      paused: 0,
+      stopReason: null,
+    }));
+    const audit = vi.fn(async (_payload: Record<string, unknown>) => undefined);
+
+    const report = await runScheduledAutopilot(
+      {
+        // Even a dependency that hands over every row cannot widen a scoped tick.
+        listSettings: async () => [
+          scheduling({ userId: "mine", mode: "COPILOT" }),
+          scheduling({ userId: "theirs" }),
+        ],
+        runForUser,
+        audit,
+      },
+      { userId: "mine" },
+    );
+
+    expect(report).toMatchObject({ scope: "user", considered: 1, due: 0, submitted: 0 });
+    expect(report.users).toEqual([]);
+    expect(runForUser).not.toHaveBeenCalled();
+    expect(audit.mock.calls[0]?.[0]).toMatchObject({
+      scope: "user",
+      userId: "mine",
+      considered: 1,
+      due: 0,
+    });
+  });
+
+  it("sweeps every account only when no account is named", async () => {
+    const report = await runScheduledAutopilot({
+      listSettings: async () => [
+        scheduling({ userId: "a" }),
+        scheduling({ userId: "b" }),
+      ],
+      runForUser: async () => ({ queued: 0, submitted: 0, paused: 0, stopReason: null }),
+      audit: async () => undefined,
+    });
+
+    expect(report).toMatchObject({ scope: "all", considered: 2, due: 2 });
+  });
+
   it("audits a tick that found nobody due", async () => {
     const audit = vi.fn(async (_payload: Record<string, unknown>) => undefined);
     const report = await runScheduledAutopilot({
