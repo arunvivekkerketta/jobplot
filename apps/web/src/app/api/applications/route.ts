@@ -136,11 +136,13 @@ export async function POST(req: Request) {
       where: { userId },
       select: { id: true },
     });
-    const version = await prisma.resumeVersion.findUnique({
-      where: { id: parsed.data.resumeVersionId },
-      select: { id: true, profileId: true, approvedAt: true },
-    });
-    if (!version || !profile || version.profileId !== profile.id) {
+    const version = profile
+      ? await prisma.resumeVersion.findFirst({
+          where: { id: parsed.data.resumeVersionId, profileId: profile.id },
+          select: { id: true, approvedAt: true },
+        })
+      : null;
+    if (!version) {
       return NextResponse.json({ error: "Unknown resume version" }, { status: 404 });
     }
     if (!version.approvedAt) {

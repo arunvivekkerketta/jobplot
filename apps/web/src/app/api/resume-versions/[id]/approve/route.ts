@@ -13,17 +13,17 @@ export async function POST(
   const { userId } = guarded;
 
   const { id } = await context.params;
-  const version = await findResumeVersion(id);
-  if (!version) {
-    return NextResponse.json({ error: "Unknown resume version" }, { status: 404 });
-  }
 
-  // Scope by the caller's profile: a version id alone must never grant access.
+  // Scope in the query itself: a version id alone must never load, or grant
+  // access to, another account's version.
   const profile = await prisma.profile.findUnique({
     where: { userId },
     select: { id: true },
   });
-  if (!profile || profile.id !== version.profileId) {
+  const version = profile
+    ? await findResumeVersion({ id, profileId: profile.id })
+    : null;
+  if (!version) {
     return NextResponse.json({ error: "Unknown resume version" }, { status: 404 });
   }
 

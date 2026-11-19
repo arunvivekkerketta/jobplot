@@ -1,11 +1,15 @@
+import { createHash, randomBytes } from "node:crypto";
+import { hash as argonHash, verify as argonVerify } from "@node-rs/argon2";
 import { Prisma, PrismaClient } from "@prisma/client";
 import { redactDeep } from "@jobpilot/llm";
 import {
   DecryptionError,
   LOGIN_ATTEMPT_RETENTION_DAYS,
+  LOGIN_FAILURE_WINDOW_MINUTES,
   buildFactIndex,
   decrypt,
   encrypt,
+  isLoginLocked,
   type JsonResumeProfile,
 } from "@jobpilot/core";
 import { EMBEDDING_MODEL, hashEmbedding, vectorLiteral } from "@jobpilot/core";
@@ -15,7 +19,9 @@ import {
   type JobDraft,
 } from "@jobpilot/sources";
 
-export { hash as hashPassword, verify as verifyPassword } from "@node-rs/argon2";
+/** The product's only password hash: argon2id with the library defaults. */
+export const hashPassword = argonHash;
+export const verifyPassword = argonVerify;
 
 export const prisma = new PrismaClient();
 
@@ -815,9 +821,9 @@ export async function listResumeVersions(profileId: string, take = 25) {
   });
 }
 
-export async function findResumeVersion(id: string) {
-  return prisma.resumeVersion.findUnique({
-    where: { id },
+export async function findResumeVersion(input: { id: string; profileId: string }) {
+  return prisma.resumeVersion.findFirst({
+    where: { id: input.id, profileId: input.profileId },
     select: {
       id: true,
       profileId: true,
@@ -889,6 +895,179 @@ export async function recordLoginAttempt(email: string, ok: boolean): Promise<vo
   await prisma.loginAttempt.create({ data: { email: normalized, ok } });
   const cutoff = new Date(Date.now() - LOGIN_ATTEMPT_RETENTION_DAYS * 24 * 60 * 60_000);
   await prisma.loginAttempt.deleteMany({ where: { at: { lt: cutoff } } });
+}
+
+export type PasswordChangeResult =
+  | { status: "UPDATED"; sessionVersion: number }
+  | { status: "WRONG_PASSWORD" }
+  | { status: "LOCKED" }
+  | { status: "UNKNOWN_USER" };
+
+/**
+ * Rotates a password after re-authenticating with the current one. The new value
+ * is hashed with argon2 (never copied or encrypted), and `sessionVersion` is
+ * bumped in the same transaction so every JWT issued earlier stops being
+ * accepted on its next `auth()` read.
+ *
+ * The UPDATE is conditional on the hash that was verified, so a concurrent reset
+ * cannot let an old password win a race. Neither the password nor its hash ever
+ * reaches the audit row (I7).
+ *
+ * Re-authentication failures count against the same per-address lockout as
+ * sign-in (M7): a stolen session must not get an unthrottled password oracle just
+ * because it already holds a valid cookie.
+ */
+export async function changePassword(input: {
+  userId: string;
+  currentPassword: string;
+  newPassword: string;
+}): Promise<PasswordChangeResult> {
+  const user = await prisma.user.findUnique({
+    where: { id: input.userId },
+    select: { id: true, email: true, passwordHash: true },
+  });
+  if (!user) return { status: "UNKNOWN_USER" };
+
+  // Too many recent failures: refuse without touching the password, so the
+  // endpoint cannot be used as a fast oracle (same policy as sign-in).
+  if (isLoginLocked(await recentFailedLogins(user.email, LOGIN_FAILURE_WINDOW_MINUTES))) {
+    return { status: "LOCKED" };
+  }
+
+  const reauthenticated = await verifyPassword(user.passwordHash, input.currentPassword);
+  if (!reauthenticated) {
+    await recordLoginAttempt(user.email, false);
+    await writeAudit({
+      actor: "USER",
+      action: "password.change.failed",
+      entityType: "User",
+      entityId: user.id,
+      actorUserId: user.id,
+      payload: { reason: "reauthentication failed" },
+    });
+    return { status: "WRONG_PASSWORD" };
+  }
+
+  // Mirrors sign-in: a successful re-authentication is recorded, so the attempt
+  // history stays one table rather than two competing counters.
+  await recordLoginAttempt(user.email, true);
+
+  const passwordHash = await hashPassword(input.newPassword);
+  return prisma.$transaction(async (tx) => {
+    const updated = await tx.user.updateMany({
+      where: { id: user.id, passwordHash: user.passwordHash },
+      data: { passwordHash, sessionVersion: { increment: 1 } },
+    });
+    if (updated.count !== 1) return { status: "WRONG_PASSWORD" as const };
+
+    const current = await tx.user.findUniqueOrThrow({
+      where: { id: user.id },
+      select: { sessionVersion: true },
+    });
+    await tx.auditLog.create({
+      data: {
+        actor: "USER",
+        action: "password.change",
+        entityType: "User",
+        entityId: user.id,
+        actorUserId: user.id,
+        payload: { sessionsRevoked: true, sessionVersion: current.sessionVersion },
+      },
+    });
+    return { status: "UPDATED" as const, sessionVersion: current.sessionVersion };
+  }, TX_OPTIONS);
+}
+
+/** How long an issued reset link stays usable. */
+export const PASSWORD_RESET_TTL_MS = 60 * 60_000;
+
+function hashResetToken(token: string): string {
+  return createHash("sha256").update(token).digest("hex");
+}
+
+/**
+ * Issues one reset link for an address. The raw token is returned exactly once
+ * and is not recoverable afterwards: only its SHA-256 hash is stored. Issuing a
+ * new link invalidates any unused link for the same account.
+ *
+ * `null` for an unknown address, so the caller (an operator CLI) learns nothing
+ * an existing account would not also reveal.
+ */
+export async function createPasswordResetToken(input: {
+  email: string;
+}): Promise<{ token: string; expiresAt: Date; userId: string } | null> {
+  const email = input.email.trim().toLowerCase();
+  const user = await prisma.user.findUnique({ where: { email }, select: { id: true } });
+  if (!user) return null;
+
+  const token = randomBytes(32).toString("base64url");
+  const expiresAt = new Date(Date.now() + PASSWORD_RESET_TTL_MS);
+
+  await prisma.$transaction(async (tx) => {
+    await tx.passwordResetToken.deleteMany({ where: { userId: user.id, usedAt: null } });
+    await tx.passwordResetToken.create({
+      data: { userId: user.id, tokenHash: hashResetToken(token), expiresAt },
+    });
+    await tx.auditLog.create({
+      data: {
+        actor: "SYSTEM",
+        action: "password.reset.requested",
+        entityType: "User",
+        entityId: user.id,
+        actorUserId: user.id,
+        payload: { expiresAt: expiresAt.toISOString() },
+      },
+    });
+  }, TX_OPTIONS);
+
+  return { token, expiresAt, userId: user.id };
+}
+
+/**
+ * Consumes a reset link and rotates the password. The token is claimed with a
+ * conditional UPDATE before the password is written, so two submissions of the
+ * same link cannot both succeed, and an expired or used link changes nothing.
+ * A successful reset revokes every existing session as well (I7).
+ */
+export async function consumePasswordResetToken(input: {
+  token: string;
+  newPassword: string;
+}): Promise<{ status: "UPDATED"; sessionVersion: number } | { status: "INVALID_TOKEN" }> {
+  const tokenHash = hashResetToken(input.token);
+  const candidate = await prisma.passwordResetToken.findUnique({
+    where: { tokenHash },
+    select: { id: true, userId: true, usedAt: true, expiresAt: true },
+  });
+  if (!candidate || candidate.usedAt || candidate.expiresAt.getTime() <= Date.now()) {
+    return { status: "INVALID_TOKEN" };
+  }
+
+  const passwordHash = await hashPassword(input.newPassword);
+  return prisma.$transaction(async (tx) => {
+    const now = new Date();
+    const claimed = await tx.passwordResetToken.updateMany({
+      where: { id: candidate.id, usedAt: null, expiresAt: { gt: now } },
+      data: { usedAt: now },
+    });
+    if (claimed.count !== 1) return { status: "INVALID_TOKEN" as const };
+
+    const updated = await tx.user.update({
+      where: { id: candidate.userId },
+      data: { passwordHash, sessionVersion: { increment: 1 } },
+      select: { sessionVersion: true },
+    });
+    await tx.auditLog.create({
+      data: {
+        actor: "SYSTEM",
+        action: "password.reset",
+        entityType: "User",
+        entityId: candidate.userId,
+        actorUserId: candidate.userId,
+        payload: { sessionsRevoked: true, sessionVersion: updated.sessionVersion },
+      },
+    });
+    return { status: "UPDATED" as const, sessionVersion: updated.sessionVersion };
+  }, TX_OPTIONS);
 }
 
 /** Failed attempts for one address inside the throttling window. */

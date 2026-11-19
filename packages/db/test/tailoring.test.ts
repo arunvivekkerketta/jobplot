@@ -81,7 +81,7 @@ describe("gate 6.3: versions persist with their reports and audit row", () => {
       pdfPath: "/api/documents/pdf-1",
       docxPath: "/api/documents/docx-1",
     });
-    const stored = await findResumeVersion(second.id);
+    const stored = await findResumeVersion({ id: second.id, profileId });
     expect(stored?.pdfPath).toBe("/api/documents/pdf-1");
     expect(stored?.docxPath).toBe("/api/documents/docx-1");
 
@@ -102,7 +102,7 @@ describe("gate 6.4: approval is explicit and audited", () => {
     });
     expect(audit?.actor).toBe("USER");
 
-    const reread = await findResumeVersion(id);
+    const reread = await findResumeVersion({ id, profileId });
     expect(reread?.approvedAt).not.toBeNull();
   });
 });

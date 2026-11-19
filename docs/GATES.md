@@ -3700,6 +3700,74 @@ TEST_EXIT=0
 
 ---
 
+## Gate 33 — tenant reads are deny-by-default
+
+| Gate | Sub-task | Observable outcome | Expected proof | Status |
+| --- | --- | --- | --- | --- |
+| 33a | Static guard over every Prisma tenant read | A new ownerless read on a tenant model fails the suite and is named with file/function/line | `packages/db/test/tenantQueryScoping.test.ts` (4 passed) + probe failure | [MET] |
+| 33b | Fix the ownerless reads the guard found | `findResumeVersion` and the applications POST resume-version probe filter by owner in the query | Code diff + phase 11 e2e (7 passed) | [MET] |
+
+### What changed
+
+- `packages/db/test/tenantQueryScoping.test.ts` walks `packages/*/src` and `apps/*/src`, parses each file with the TypeScript compiler, and finds every `prisma.<model>.<read>` / `tx.<model>.<read>` call. Tenant models are mapped to their owner column (`userId`, `profileId`, `applicationId`, `actorUserId`, `gapReportId`). The call fails unless its literal `where` names the owner (directly, or via a relation such as `application: { userId }`).
+- `Job` is the only entry in `GLOBAL_MODELS`: postings are shared content. `User` and `LoginAttempt` are deliberately outside the tenant set (identity lookup and email-keyed throttle).
+- Three ownerless reads are exempt with self-invalidating reasons:
+  reset-token redemption (the token is the credential), the cross-account stale-claim sweep, and the cron settings read.
+  A conditional or forwarded `where` is not accepted as proof of ownership; it needs an exemption.
+- `findResumeVersion` now takes `{ id, profileId }` and uses `findFirst` with both columns; the approve route loads the caller's profile first, so another account's version is never loaded.
+- The applications POST resume-version check uses `findFirst({ where: { id, profileId } })` instead of loading by id and comparing afterwards.
+
+### Mutation control
+
+Temporary `apps/web/src/app/api/__tenant_probe/route.ts` with an ownerless read:
+
+```ts
+const rows = await prisma.application.findMany({ where: { status: "QUEUED" } });
+```
+
+```
+× has an owner predicate on every tenant read, or a reasoned exemption
++ [ "apps/web/src/app/api/__tenant_probe/route.ts::GET::application:findMany (line 4)" ]
+PROBE_EXIT=1
+```
+
+The directory was removed and `git status --short apps/web/src/app/api` listed only the pre-existing password work.
+
+### Real output
+
+```
+$ pnpm --filter @jobpilot/db exec vitest run test/tenantQueryScoping.test.ts
+ ✓ test/tenantQueryScoping.test.ts (4 tests) 16ms
+TENANT_GUARD_EXIT=0
+
+$ pnpm --filter @jobpilot/web exec playwright test tests/e2e/phase11-scoping.spec.ts --reporter=line
+  7 passed (52.4s)
+PHASE11_EXIT=0
+
+$ pnpm --filter @jobpilot/db test
+ Test Files  13 passed (13)
+      Tests  56 passed (56)
+DB_TEST_EXIT=0
+
+$ pnpm lint
+LINT_EXIT=0
+
+$ pnpm typecheck
+ Tasks:    10 successful, 10 total
+TYPECHECK_EXIT=0
+
+$ pnpm test
+ Tasks:    8 successful, 8 total
+TEST_EXIT=0
+```
+
+### Limits
+
+- This is a CI source guard, not a runtime Prisma extension: raw SQL (`$queryRaw`/`$executeRaw`) and writes are out of scope. Reads reached through a dynamically built `where` variable are reported as violations unless exempted, so they fail closed rather than pass silently.
+- Ownership is proven by the presence of the owner column in the literal `where`, not by tracing the value back to the session; gate 20n and the route-level e2e remain the behavioural proof.
+
+---
+
 ## Gate 20j — fresh-eyes review and simplification
 
 | Gate | Sub-task | Observable outcome | Expected proof | Status |
