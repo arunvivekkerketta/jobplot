@@ -3638,3 +3638,62 @@ unscoped queries are shared `Job` reads on Jobs/Letters/Tailor, which are intent
 | Gate | Sub-task | Observable outcome | Expected proof | Status |
 | --- | --- | --- | --- | --- |
 | 20p | Gates green, evidence recorded, commit created | `pnpm lint`, `pnpm typecheck`, `pnpm test` and the scoping e2e pass; this section is appended; one commit | Real output above and `git log -1` | [MET] |
+
+---
+
+## Gate 20q — every API route method is guarded or explicitly public
+
+| Gate | Sub-task | Observable outcome | Expected proof | Status |
+| --- | --- | --- | --- | --- |
+| 20q | Route authorization inventory | Every exported HTTP method under `apps/web/src/app/api` calls `requireUserRequest`, or its route is on a two-entry allowlist with a reason; a new unguarded route fails the suite | `apps/web/test/routeAuthInventory.test.ts` (4 passed) plus probe failure | [MET] |
+
+### What changed
+
+- `apps/web/test/routeAuthInventory.test.ts` walks every `route.ts` below `src/app/api`, parses it with the TypeScript compiler and collects exported `GET/POST/PUT/PATCH/DELETE/HEAD/OPTIONS` declarations, including `export const { GET, POST } = handlers;`.
+- Each method's AST is searched for a real `requireUserRequest(...)` call (an import or comment does not satisfy it).
+- `PUBLIC_ROUTES` has exactly two entries, each with its rationale:
+  `api/auth/[...nextauth]/route.ts` (NextAuth authenticates itself) and
+  `api/password/reset/route.ts` (the single-use token is the credential).
+- The suite also fails if a route file exports no recognized method (so a renamed handler cannot silently skip the check), if fewer than 20 route files are found, or if an allowlist entry no longer exists.
+
+### Mutation control
+
+A temporary `apps/web/src/app/api/__inventory_probe/route.ts` exporting an unguarded `POST` was added, the suite run, and the directory removed:
+
+```
+× requires every exported method to call requireUserRequest unless allowlisted
+AssertionError: Unguarded API methods. ...:: expected [ Array(1) ] to deeply equal []
++ [ "apps/web/src/app/api/__inventory_probe/route.ts::POST" ]
+PROBE_EXIT=1
+```
+
+After removal, `git status --short apps/web/src/app/api` lists only the pre-existing unrelated `password/` directory.
+
+### Real output
+
+```
+$ pnpm --filter @jobpilot/web exec vitest run test/routeAuthInventory.test.ts
+ ✓ test/routeAuthInventory.test.ts (4 tests) 4ms
+INVENTORY_EXIT=0
+
+$ pnpm --filter @jobpilot/web test
+ Test Files  5 passed (5)
+      Tests  33 passed (33)
+WEB_TEST_EXIT=0
+
+$ pnpm lint
+LINT_EXIT=0
+
+$ pnpm typecheck
+ Tasks:    10 successful, 10 total
+TYPECHECK_EXIT=0
+
+$ pnpm test
+ Tasks:    8 successful, 8 total
+TEST_EXIT=0
+```
+
+### Limits
+
+- The check is static: it proves each method calls the shared guard by name, not that the route's own queries are tenant-scoped. The `*ForUser` contract and gate 20n cover ownership.
+- Only exported declarations named like HTTP methods are inspected; a route that exports no recognized method is itself a failure, so this cannot be bypassed silently.
