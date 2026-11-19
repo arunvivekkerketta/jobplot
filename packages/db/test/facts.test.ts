@@ -20,9 +20,7 @@ beforeAll(async () => {
 });
 
 afterAll(async () => {
-  if (profileId) {
-    await prisma.auditLog.deleteMany({ where: { entityId: profileId } });
-  }
+  // Audit rows are append-only now: cleanup leaves them in place.
   if (userId) {
     await prisma.user.delete({ where: { id: userId } }).catch(() => undefined);
   }

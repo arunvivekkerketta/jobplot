@@ -11,6 +11,9 @@ model User {
   id            String            @id @default(cuid())
   email         String            @unique
   passwordHash  String
+  /// Bumped whenever the password changes. Every JWT carries the version it was
+  /// signed with, so a bumped value revokes tokens already in the wild.
+  sessionVersion Int              @default(0)
   createdAt     DateTime          @default(now())
   profile       Profile?
   settings      Settings?
@@ -18,6 +21,21 @@ model User {
   documents     Document[]
   autopilotRuns AutopilotRun[]
   applications  Application[]
+  resetTokens   PasswordResetToken[]
+}
+
+/// A single-use password reset link. Only the SHA-256 hash of the token is
+/// stored; the raw value exists once, when it is issued out-of-band.
+model PasswordResetToken {
+  id        String    @id @default(cuid())
+  userId    String
+  user      User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  tokenHash String    @unique
+  expiresAt DateTime
+  usedAt    DateTime?
+  createdAt DateTime  @default(now())
+
+  @@index([userId])
 }
 
 model Profile {
@@ -221,6 +239,8 @@ model Settings {
 /// cascade would erase it.
 model AuditLog {
   id          String   @id @default(cuid())
+  /// Monotonic insertion order for the hash chain; never reused.
+  seq         BigInt   @unique @default(autoincrement())
   at          DateTime @default(now())
   actor       String
   actorUserId String?
@@ -228,6 +248,9 @@ model AuditLog {
   entityType  String
   entityId    String?
   payload     Json
+  /// SHA-256 chain links written by the database trigger (gate 34).
+  prevHash    String?
+  hash        String?
 
   @@index([actorUserId, action, at])
 }

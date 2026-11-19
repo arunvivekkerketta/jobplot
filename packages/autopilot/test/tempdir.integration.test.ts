@@ -137,7 +137,7 @@ describe.skipIf(!IS_E2E_DATABASE)("gate 2.4: a failed real run leaves no temp di
     // settings row, documents, then the profile, which takes its facts, matches
     // and resume versions with it.
     await prisma.application.deleteMany({ where: { jobId } });
-    await prisma.auditLog.deleteMany({ where: { action: "autopilot.unavailable", entityId: userId } });
+    // Audit rows are append-only now: cleanup leaves them in place.
     await prisma.settings.deleteMany({ where: { userId } });
     await prisma.document.deleteMany({ where: { userId } });
     await prisma.profile.deleteMany({ where: { userId } });

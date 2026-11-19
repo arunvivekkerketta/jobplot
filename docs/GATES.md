@@ -3768,6 +3768,67 @@ TEST_EXIT=0
 
 ---
 
+## Gate 34 — the audit log is append-only and tamper-evident
+
+| Gate | Sub-task | Observable outcome | Expected proof | Status |
+| --- | --- | --- | --- | --- |
+| 34a | Hash-chain every audit insert | Each row stores `seq`, `prevHash`, `hash`; concurrent writers serialize and seq order matches hash order | Migration + `auditChain.test.ts` (3 passed) | [MET] |
+| 34b | Reject rewrites | UPDATE and DELETE on `AuditLog` raise at the database | `auditChain.test.ts` rejects both | [MET] |
+| 34c | Verification check | `verifyAuditChain()` / `pnpm --filter @jobpilot/db audit:verify` reports the first broken seq or intact | 3,803 rows verified; tamper case detects a mismatch | [MET] |
+| 34d | Existing gates stay green | db/e2e/typecheck/lint/test pass with audit cleanup removed | Output below | [MET] |
+
+### What changed
+
+- Three migrations add `seq`, `prevHash`, `hash`, then correct sequence assignment under the advisory lock, then repair a chain built with the racy order. `audit_log_hash()` is one immutable SQL function shared by backfill, trigger and verifier, so the canonical input can never drift.
+- `audit_log_chain()` (BEFORE INSERT) takes `pg_advisory_xact_lock`, assigns the chain `seq` inside the lock, reads the tip hash and writes `prevHash`/`hash`.
+- `audit_log_immutable()` (BEFORE UPDATE OR DELETE) raises `AuditLog is append-only`.
+- `audit_chain_verify()` recomputes every link and returns `(checked, broken_seq)`; `verifyAuditChain()` in `@jobpilot/db` and `pnpm --filter @jobpilot/db audit:verify` expose it.
+- `recordApplicationResult` writes browser-action audit rows one INSERT at a time: a multi-row `createMany` cannot see its sibling rows in a BEFORE trigger.
+- Test cleanups no longer delete audit rows (they are append-only); assertions use unique ids and stay relative.
+- The legacy backfill test runs its migration-time UPDATE with the immutability trigger suspended inside a rolled-back transaction, so it proves the shipped SQL without leaving stale hashes.
+
+### Verification and tamper proof
+
+```
+$ pnpm --filter @jobpilot/db audit:verify
+audit chain intact: 3803 rows verified
+VERIFY_EXIT=0
+
+$ pnpm --filter @jobpilot/db test
+test/auditChain.test.ts (3 tests):
+  ✓ links each insert to the previous hash and verifies intact
+  ✓ refuses UPDATE and DELETE at the database
+  ✓ detects a hash mismatch when a row is altered
+ Test Files  14 passed (14)
+      Tests  59 passed (59)
+DB_TEST_EXIT=0
+
+$ playwright phase11+12+13
+  9 passed (1.1m)
+E2E_EXIT=0
+
+$ pnpm lint
+LINT_EXIT=0
+
+$ pnpm typecheck
+ Tasks:    10 successful, 10 total
+TYPECHECK_EXIT=0
+
+$ pnpm test
+ Tasks:    8 successful, 8 total
+TEST_EXIT=0
+```
+
+The chain-order test originally failed under concurrent inserts because `BIGSERIAL` assigned `seq` before the advisory lock. Moving sequence assignment inside the lock fixed it; the repair migration brings databases that already contained rows back to a consistent chain (this dev database had 3,803 rows).
+
+### Limits
+
+- This is tamper-evident, not tamper-proof: the application database role owns the table and can disable triggers. Real prevention needs a separate insert-only role for the app, which this single-URL deployment does not have.
+- SHA-256 without a secret key detects edits unless the attacker recomputes the whole chain; it is not an HMAC.
+- Deleting the newest rows is not detected by the chain alone; anchoring the tip hash outside the database would be required.
+
+---
+
 ## Gate 20j — fresh-eyes review and simplification
 
 | Gate | Sub-task | Observable outcome | Expected proof | Status |

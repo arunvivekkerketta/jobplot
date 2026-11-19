@@ -50,7 +50,7 @@ afterAll(async () => {
   });
   await prisma.application.deleteMany({ where: { job: { canonicalUrl: { contains: stamp } } } });
   await prisma.job.deleteMany({ where: { canonicalUrl: { contains: stamp } } });
-  await prisma.auditLog.deleteMany({ where: { entityId: { in: userIds } } });
+  // Audit rows are append-only now: cleanup leaves them in place.
   await prisma.user.deleteMany({ where: { id: { in: userIds } } });
   await prisma.$disconnect();
 });

@@ -36,8 +36,7 @@ beforeAll(async () => {
 });
 
 afterAll(async () => {
-  await prisma.auditLog.deleteMany({ where: { entityId: { in: [...versionIds, ...answerIds] } } });
-  await prisma.auditLog.deleteMany({ where: { entityId: profileId } });
+  // Audit rows are append-only now: cleanup leaves them in place.
   await prisma.resumeVersion.deleteMany({ where: { profileId } });
   await prisma.answerBankEntry.deleteMany({ where: { userId } });
   await prisma.fact.deleteMany({ where: { profileId } });

@@ -12,6 +12,8 @@
     "db:migrate": "prisma migrate deploy",
     "db:migrate:dev": "prisma migrate dev",
     "db:seed": "tsx src/seed.ts",
+    "auth:reset": "tsx src/resetToken.ts",
+    "audit:verify": "tsx src/verifyAudit.ts",
     "db:studio": "prisma studio",
     "typecheck": "tsc --noEmit -p tsconfig.json",
     "test": "vitest run --passWithNoTests",

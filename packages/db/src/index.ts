@@ -47,6 +47,24 @@ export interface AuditInput {
   payload: Record<string, unknown>;
 }
 
+/**
+ * Verifies the append-only audit chain in the database (gate 34). Returns the
+ * number of rows checked and the first `seq` whose stored hash or previous link
+ * does not match; `brokenSeq: null` means intact.
+ */
+export async function verifyAuditChain(): Promise<{
+  checked: number;
+  brokenSeq: string | null;
+}> {
+  const [row] = await prisma.$queryRaw<Array<{ checked: bigint; broken_seq: bigint | null }>>`
+    SELECT checked, broken_seq FROM audit_chain_verify()
+  `;
+  return {
+    checked: Number(row?.checked ?? 0),
+    brokenSeq: row?.broken_seq == null ? null : String(row.broken_seq),
+  };
+}
+
 /** Writes an AuditLog row; the payload passes through redaction first (I7/I8). */
 export async function writeAudit(entry: AuditInput): Promise<void> {
   await prisma.auditLog.create({
@@ -506,10 +524,13 @@ export async function recordApplicationResult(
         select: { id: true, status: true, _count: { select: { events: true } } },
       });
 
-      if (input.actions.length > 0) {
-        await tx.auditLog.createMany({
-          data: input.actions.map((action) => ({
-            actor: "BROWSER" as const,
+      // One INSERT per action, not createMany: the chain trigger takes the tip
+      // from rows already inserted, and a multi-row statement's BEFORE trigger
+      // cannot see its sibling rows (gate 34).
+      for (const action of input.actions) {
+        await tx.auditLog.create({
+          data: {
+            actor: "BROWSER",
             action: `browser.${action.kind.toLowerCase()}`,
             entityType: "Application",
             entityId: input.applicationId,
@@ -518,7 +539,7 @@ export async function recordApplicationResult(
               detail: action.detail,
               field: action.field ?? null,
             }) as Prisma.InputJsonValue,
-          })),
+          },
         });
       }
 

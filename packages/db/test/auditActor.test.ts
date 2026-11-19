@@ -36,8 +36,7 @@ async function makeUser(label: string): Promise<string> {
 
 afterAll(async () => {
   await prisma.application.deleteMany({ where: { jobId: { in: jobIds } } });
-  await prisma.auditLog.deleteMany({ where: { actorUserId: { in: userIds } } });
-  await prisma.auditLog.deleteMany({ where: { entityId: { in: userIds } } });
+  // Audit rows are append-only now: cleanup leaves them in place.
   await prisma.answerBankEntry.deleteMany({ where: { userId: { in: userIds } } });
   await prisma.profile.deleteMany({ where: { userId: { in: userIds } } });
   await prisma.job.deleteMany({ where: { id: { in: jobIds } } });
@@ -224,13 +223,32 @@ describe("the shipped backfill attributes existing rows to their owner", () => {
     const statements = backfillStatements();
     // Eight statements: one per entity type the migration knows how to attribute.
     expect(statements).toHaveLength(8);
-    for (const statement of statements) await prisma.$executeRawUnsafe(statement);
 
-    const rows = await prisma.auditLog.findMany({
-      where: { id: { in: seeded.map((row) => row.id) } },
-      select: { action: true, actorUserId: true },
-      orderBy: { action: "asc" },
-    });
+    // The backfill is a migration-time UPDATE, and the chain trigger now makes the
+    // table append-only. Run it with the immutability trigger suspended inside a
+    // transaction, read the result, then roll back: the shipped migration's effect
+    // is proven without leaving rewritten audit rows (or stale hashes) behind.
+    class RollbackBackfill extends Error {}
+    let rows: Array<{ action: string; actorUserId: string | null }> = [];
+    await prisma
+      .$transaction(
+        async (tx) => {
+          await tx.$executeRawUnsafe(
+            'ALTER TABLE "AuditLog" DISABLE TRIGGER "AuditLog_immutable"',
+          );
+          for (const statement of statements) await tx.$executeRawUnsafe(statement);
+          rows = await tx.auditLog.findMany({
+            where: { id: { in: seeded.map((row) => row.id) } },
+            select: { action: true, actorUserId: true },
+            orderBy: { action: "asc" },
+          });
+          throw new RollbackBackfill();
+        },
+        { timeout: 15_000 },
+      )
+      .catch((error: unknown) => {
+        if (!(error instanceof RollbackBackfill)) throw error;
+      });
     const byAction = new Map(rows.map((row) => [row.action, row.actorUserId]));
 
     expect(byAction.get("settings.update")).toBe(owner);

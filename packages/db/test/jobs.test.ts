@@ -18,9 +18,7 @@ function posting(url: string, descriptionText: string) {
 
 afterAll(async () => {
   await prisma.job.deleteMany({ where: { canonicalUrl: { contains: stamp } } });
-  await prisma.auditLog.deleteMany({
-    where: { action: { in: ["job.import"] }, at: { gte: startedAt } },
-  });
+  // Audit rows are append-only now: cleanup leaves them in place.
   await prisma.$disconnect();
 });
 
