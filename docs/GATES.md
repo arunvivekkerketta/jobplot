@@ -2995,3 +2995,64 @@ $ pnpm --filter @jobpilot/db exec vitest run → 35 passed (35)
   the spec to a script that is not part of its runtime.
 - Only the affected spec and the db package were rerun. The full Playwright suite was not repeated for
   a change confined to one spec and the e2e seed.
+
+## Phase 31 — the remaining owner-scoped routes, across accounts
+
+Phase 29 covered `applications/[id]/result` and `…/approve`. Three more routes read a row by id, so
+the second tenant now posts their ids too: document bytes, resume-version approval and a queued
+Auto-Pilot run. Each case asserts the stranger's `404` and then the owner's success on the same id,
+so a refusal cannot be mistaken for a broken id.
+
+`DELETE /api/documents/[id]` **does not exist** in this codebase: no route handler, no db helper, no UI
+affordance. Next answers `405` to every account, so there is nothing for ownership to protect — the
+spec asserts that `405` and then that the owner's document is still readable, which is the honest
+version of that check. Adding a delete endpoint is a product decision (it would need an audit row
+under I8), not a test change.
+
+| Gate | Sub-Task Name | Observable Outcome | Expected Proof | Status |
+| --- | --- | --- | --- | --- |
+| 20h | Document bytes are owner-only | stranger `GET /api/documents/<owner id>` → `404 {error:"Not found"}`; owner → `200` `application/pdf` | phase11 gate 20d test | [MET] |
+| 20i | Another account cannot approve a resume version | stranger `POST /api/resume-versions/<owner id>/approve` → `404 {error:"Unknown resume version"}`; owner → `200` with `approvedAt` | phase11 gate 20d test | [MET] |
+| 20j | A run poll is owner-only | stranger `GET /api/autopilot/runs/<owner id>` → `404 {error:"Unknown run"}`; owner → `200` | phase11 gate 20d test | [MET] |
+| 20k | Deleting someone's document is not possible | `DELETE /api/documents/<owner id>` → `405` (no handler), and the owner can still read the document afterwards | phase11 gate 20d test | [MET] |
+| 20l | The document check bites | removing `userId` from the route's `findFirst` returns the PDF to the stranger: `Expected: 404, Received: 200` | mutation control, reverted | [MET] |
+| 20m | The approve check bites | disabling the profile-ownership guard returns `200`: `Expected: 404, Received: 200` | mutation control, reverted | [MET] |
+| 20n | The run check bites | removing `userId` from `getAutopilotRun` returns the run: `Expected: 404, Received: 200` | mutation control, reverted | [MET] |
+
+### Evidence
+
+```
+$ pnpm --filter @jobpilot/web exec playwright test tests/e2e/phase11-scoping.spec.ts --reporter=line
+  3 passed (34.3s)
+
+$ mutation control — documents route drops `userId`
+    Error: %PDF-1.3          # the stranger received the owner's PDF
+    Expected: 404
+    Received: 200
+  1 failed
+
+$ mutation control — approve route drops the profile-ownership guard
+    Expected: 404
+    Received: 200
+  1 failed
+
+$ mutation control — getAutopilotRun drops `userId`
+    Expected: 404
+    Received: 200
+  1 failed
+
+$ pnpm lint → 0    pnpm typecheck → 0
+$ pnpm --filter @jobpilot/db exec vitest run → 35 passed (35)
+```
+
+### Deviations and limits
+
+- The first approve mutation was too weak to prove anything: it replaced the guard with `if (!profile)`,
+  and the second tenant has no profile at all, so the route still answered `404` and the spec passed.
+  The control was re-run with the entire guard disabled, which fails as shown above. A mutation that
+  does not actually remove the protection is worse than none, because it looks like proof.
+- `DELETE /api/documents/[id]` is not tested as a `404` because the endpoint does not exist; see above.
+- The run used for gate 20j is queued with `jobIds: ["missing-job"]`, so the in-process worker finishes
+  it without touching a portal. The gate only needs a real run id.
+- The three cases share one spec file with Phase 29's, so `-g "gate 20d"` selects them for the mutation
+  controls; a full suite run is not repeated for a test-only change.

@@ -172,3 +172,82 @@ test("gate 20c: approving another account's application never reaches the browse
   // I3/I4 hold across accounts: a refused approve sent nothing to the mock ATS.
   expect(await submitCount()).toBe(postsBefore);
 });
+
+test("gate 20d/20e/20f: another account's document, resume version and run are 404 over HTTP", async ({
+  browser,
+  page,
+}) => {
+  await signIn(page, "admin@jobpilot.local", "jobpilot-admin");
+  await importProfile(page);
+
+  const render = await page.request.post("/api/documents", { data: { format: "pdf" } });
+  expect(render.status(), await render.text()).toBe(200);
+  const documentId = ((await render.json()) as { id: string }).id;
+
+  const job = await page.request.post("/api/jobs", {
+    data: {
+      title: `Scoping artifacts ${stamp}`,
+      company: "NimbusPay",
+      url: `${MOCK}/greenhouse/sample?job=owner-artifacts-${stamp}`,
+      location: "London, UK",
+      text: "Backend Engineer. Python, PostgreSQL, Kubernetes. 5+ years experience.",
+    },
+  });
+  expect(job.status(), await job.text()).toBe(201);
+  const jobId = ((await job.json()) as { job: { id: string } }).job.id;
+
+  const tailored = await page.request.post("/api/resume-versions", { data: { jobId } });
+  expect(tailored.status(), await tailored.text()).toBe(201);
+  const versionId = ((await tailored.json()) as { id: string }).id;
+
+  // A run that has nothing to do: the gate only needs a real run id to poll.
+  const queuedRun = await page.request.post("/api/autopilot", {
+    data: { action: "run", jobIds: ["missing-job"] },
+  });
+  expect(queuedRun.status(), await queuedRun.text()).toBe(202);
+  const runId = ((await queuedRun.json()) as { runId: string }).runId;
+  expect(runId).toBeTruthy();
+
+  const second = await browser.newContext();
+  try {
+    const secondPage = await second.newPage();
+    await signInAsSecondTenant(secondPage);
+
+    const document = await secondPage.request.get(`/api/documents/${documentId}`);
+    expect(document.status(), await document.text()).toBe(404);
+    expect(await document.json()).toMatchObject({ error: "Not found" });
+
+    // This route has no DELETE handler for anyone (Next answers 405), so a delete
+    // can never reach another account's document. The owner's copy is asserted
+    // intact below, which is what makes that 405 harmless rather than academic.
+    const deleted = await secondPage.request.delete(`/api/documents/${documentId}`);
+    expect(deleted.status()).toBe(405);
+
+    const approve = await secondPage.request.post(`/api/resume-versions/${versionId}/approve`, {
+      data: {},
+    });
+    expect(approve.status(), await approve.text()).toBe(404);
+    expect(await approve.json()).toMatchObject({ error: "Unknown resume version" });
+
+    const run = await secondPage.request.get(`/api/autopilot/runs/${runId}`);
+    expect(run.status(), await run.text()).toBe(404);
+    expect(await run.json()).toMatchObject({ error: "Unknown run" });
+  } finally {
+    await second.close();
+  }
+
+  // The owner reaches all three, so the refusals were ownership, not bad ids.
+  const ownDocument = await page.request.get(`/api/documents/${documentId}`);
+  expect(ownDocument.status()).toBe(200);
+  expect(ownDocument.headers()["content-type"]).toContain("application/pdf");
+
+  const ownApprove = await page.request.post(`/api/resume-versions/${versionId}/approve`, {
+    data: {},
+  });
+  expect(ownApprove.status(), await ownApprove.text()).toBe(200);
+  expect(((await ownApprove.json()) as { approvedAt: string | null }).approvedAt).toBeTruthy();
+
+  const ownRun = await page.request.get(`/api/autopilot/runs/${runId}`);
+  expect(ownRun.status(), await ownRun.text()).toBe(200);
+  expect(await ownRun.json()).toMatchObject({ id: runId });
+});
