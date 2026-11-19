@@ -28,6 +28,7 @@ export default function AutopilotPanel({ initial }: { initial: AutopilotStatus }
   const [stopping, setStopping] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [result, setResult] = useState<ActionResult | null>(null);
+  const [portalPassword, setPortalPassword] = useState("");
   const inFlight = useRef<AbortController | null>(null);
 
   async function post(
@@ -212,6 +213,23 @@ export default function AutopilotPanel({ initial }: { initial: AutopilotStatus }
 
       <div className="card" data-testid="autopilot-portals">
         <h2 className="font-semibold">Portals</h2>
+        <div className="mt-3 max-w-sm">
+          <label htmlFor="portal-password" className="mb-1 block text-sm font-medium">
+            Current password
+          </label>
+          <input
+            id="portal-password"
+            type="password"
+            autoComplete="current-password"
+            data-testid="portal-password"
+            className="input"
+            value={portalPassword}
+            onChange={(e) => setPortalPassword(e.target.value)}
+          />
+          <p className="mt-1 text-xs text-neutral-600">
+            Required to unlock a portal for unattended submission.
+          </p>
+        </div>
         {initial.portals.length === 0 ? (
           <p className="mt-2 text-sm text-neutral-600">No postings imported yet.</p>
         ) : (
@@ -268,10 +286,14 @@ export default function AutopilotPanel({ initial }: { initial: AutopilotStatus }
                   <button
                     type="button"
                     className="btn-primary"
-                    disabled={running}
+                    disabled={running || portalPassword.length === 0}
                     onClick={() =>
                       post(
-                        { action: "unlock", portal: portal.portal },
+                        {
+                          action: "unlock",
+                          portal: portal.portal,
+                          currentPassword: portalPassword,
+                        },
                         {
                           confirmText:
                             `Unlock ${portal.portal} for Auto-Pilot?\n\n` +

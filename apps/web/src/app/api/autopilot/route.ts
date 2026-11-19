@@ -16,11 +16,17 @@ import {
 } from "@jobpilot/autopilot";
 import { requireUserRequest } from "@/lib/guard";
 import { isCronRequest, readCronSecret } from "@/lib/cron-secret";
+import { requireStepUp } from "@/lib/step-up";
 
 export const dynamic = "force-dynamic";
 
 const actionSchema = z.discriminatedUnion("action", [
-  z.object({ action: z.literal("unlock"), portal: z.string().min(1).max(40) }),
+  z.object({
+    action: z.literal("unlock"),
+    portal: z.string().min(1).max(40),
+    /** Re-authentication for enabling unattended submission on this portal. */
+    currentPassword: z.string().min(1).max(200),
+  }),
   z.object({ action: z.literal("lock"), portal: z.string().min(1).max(40) }),
   z.object({
     action: z.literal("run"),
@@ -62,12 +68,19 @@ export async function POST(req: Request) {
     );
   }
 
-  if (parsed.data.action === "unlock" || parsed.data.action === "lock") {
-    const result = await updatePortal(
-      userId,
-      parsed.data.portal,
-      parsed.data.action === "unlock",
-    );
+  if (parsed.data.action === "unlock") {
+    const denied = await requireStepUp(userId, parsed.data.currentPassword);
+    if (denied) return denied;
+    const result = await updatePortal(userId, parsed.data.portal, true);
+    if (!result.ok) {
+      return NextResponse.json({ error: result.error }, { status: result.status });
+    }
+    return NextResponse.json(result, { headers: { "Cache-Control": "no-store" } });
+  }
+
+  if (parsed.data.action === "lock") {
+    // Locking is a safety-off change and needs no step-up.
+    const result = await updatePortal(userId, parsed.data.portal, false);
     if (!result.ok) {
       return NextResponse.json({ error: result.error }, { status: result.status });
     }

@@ -5,6 +5,7 @@ import {
   consumePasswordResetToken,
   createPasswordResetToken,
   prisma,
+  reauthenticate,
   verifyPassword,
 } from "../src/index.js";
 
@@ -134,6 +135,27 @@ describe("password change requires re-authentication", () => {
     expect(
       await changePassword({ userId, currentPassword: OLD_PASSWORD, newPassword: NEW_PASSWORD }),
     ).toMatchObject({ status: "UPDATED", sessionVersion: 1 });
+  });
+
+  it("step-up reauthentication uses the same lockout as password change", async () => {
+    const userId = await makeUser();
+    const email = await emailOf(userId);
+
+    for (let attempt = 0; attempt < LOGIN_FAILURE_LIMIT; attempt += 1) {
+      expect(await reauthenticate({ userId, password: "wrong" })).toEqual({
+        status: "WRONG_PASSWORD",
+      });
+    }
+    // A valid password is refused once the account is locked.
+    expect(await reauthenticate({ userId, password: OLD_PASSWORD })).toEqual({
+      status: "LOCKED",
+    });
+
+    await prisma.loginAttempt.updateMany({
+      where: { email, ok: false },
+      data: { at: new Date(Date.now() - (LOGIN_FAILURE_WINDOW_MINUTES + 1) * 60_000) },
+    });
+    expect(await reauthenticate({ userId, password: OLD_PASSWORD })).toEqual({ status: "OK" });
   });
 
   it("rehashes with argon2, revokes sessions and writes one audit row", async () => {

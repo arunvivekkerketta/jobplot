@@ -92,6 +92,7 @@ test("gate 4.2: pressing Approve and send on /applications sends a paused Co-Pil
         killSwitch: false,
         dailyCap: 10,
         matchThreshold: 50,
+        currentPassword: "jobpilot-admin",
       },
     });
     expect(configured.status()).toBe(200);
@@ -195,6 +196,7 @@ test("gate 4.2: pressing Approve and send on /applications sends a paused Co-Pil
         matchThreshold: previous.matchThreshold,
         killSwitch: previous.killSwitch,
         allowSubmit: previous.allowSubmit,
+        currentPassword: "jobpilot-admin",
       },
     });
   }

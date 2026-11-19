@@ -5,6 +5,7 @@ import { approveCoPilotApplications } from "./trust";
 import { queueAutopilotRun } from "./run";
 
 const MOCK = process.env.MOCK_ATS_URL ?? "http://localhost:4600";
+const ADMIN_PASSWORD = "jobpilot-admin";
 const stamp = Date.now();
 const fixturePath = path.resolve(__dirname, "../../../../fixtures/sample-resume.json");
 
@@ -110,16 +111,28 @@ test("gate 7.1-7.5: Auto-Pilot submits unattended behind portals, caps and audit
   // The threshold stays a user setting: these postings score 61, so 50 makes them
   // eligible while every other gate below is still exercised.
   const off = await page.request.put("/api/settings", {
-    data: { allowSubmit: false, killSwitch: false, dailyCap: 10, matchThreshold: 50 },
+    data: {
+      allowSubmit: false,
+      killSwitch: false,
+      dailyCap: 10,
+      matchThreshold: 50,
+      currentPassword: ADMIN_PASSWORD,
+    },
   });
   expect(off.status()).toBe(200);
   const refused = await page.request.post("/api/autopilot", {
-    data: { action: "unlock", portal: "manual" },
+    data: { action: "unlock", portal: "manual", currentPassword: ADMIN_PASSWORD },
   });
   expect(refused.status()).toBe(409);
 
   const on = await page.request.put("/api/settings", {
-    data: { allowSubmit: true, killSwitch: false, dailyCap: 10, matchThreshold: 50 },
+    data: {
+      allowSubmit: true,
+      killSwitch: false,
+      dailyCap: 10,
+      matchThreshold: 50,
+      currentPassword: ADMIN_PASSWORD,
+    },
   });
   expect(on.status()).toBe(200);
 
@@ -151,7 +164,7 @@ test("gate 7.1-7.5: Auto-Pilot submits unattended behind portals, caps and audit
       ).toBe(stillNeeded - 1);
     }
     const stillLocked = await page.request.post("/api/autopilot", {
-      data: { action: "unlock", portal: "manual" },
+      data: { action: "unlock", portal: "manual", currentPassword: ADMIN_PASSWORD },
     });
     expect(stillLocked.status(), JSON.stringify(beforeLadder)).toBe(409);
     expect(((await stillLocked.json()) as { error: string }).error).toContain(
@@ -165,7 +178,7 @@ test("gate 7.1-7.5: Auto-Pilot submits unattended behind portals, caps and audit
   }
 
   const unlocked = await page.request.post("/api/autopilot", {
-    data: { action: "unlock", portal: "manual" },
+    data: { action: "unlock", portal: "manual", currentPassword: ADMIN_PASSWORD },
   });
   expect(unlocked.status()).toBe(200);
 
@@ -256,8 +269,8 @@ test("gate 7.1-7.5: Auto-Pilot submits unattended behind portals, caps and audit
   expect(afterStopBody.skipped.map((entry) => entry.reason)).toContain("KILL_SWITCH");
   expect(await submissions(page)).toHaveLength(1);
 
-  const unlockWhileStopped = await page.request.post("/api/autopilot", {
-    data: { action: "unlock", portal: "manual" },
+  const unlockWhileStopped =   await page.request.post("/api/autopilot", {
+    data: { action: "unlock", portal: "manual", currentPassword: ADMIN_PASSWORD },
   });
   expect(unlockWhileStopped.status()).toBe(409);
 });
@@ -267,8 +280,12 @@ test("gate 7.7: the page shows portals, the queue and the last run", async ({ pa
   // Unlock and Run now ask the user to confirm what Auto-Pilot may do (I3).
   page.on("dialog", (dialog) => void dialog.accept());
 
-  await page.request.put("/api/settings", { data: { killSwitch: false, allowSubmit: true } });
-  await page.request.post("/api/autopilot", { data: { action: "unlock", portal: "manual" } });
+  await page.request.put("/api/settings", {
+    data: { killSwitch: false, allowSubmit: true, currentPassword: ADMIN_PASSWORD },
+  });
+  await page.request.post("/api/autopilot", {
+    data: { action: "unlock", portal: "manual", currentPassword: ADMIN_PASSWORD },
+  });
 
   await page.goto("/autopilot");
   await expect(page.getByTestId("autopilot-page")).toBeVisible();
@@ -299,6 +316,7 @@ test("gate 7.7: the page shows portals, the queue and the last run", async ({ pa
     "false",
     { timeout: 20_000 },
   );
+  await page.getByTestId("portal-password").fill(ADMIN_PASSWORD);
   await page.getByTestId("portal-unlock").first().click();
   await expect(page.getByTestId("portal-row").first()).toHaveAttribute(
     "data-unlocked",

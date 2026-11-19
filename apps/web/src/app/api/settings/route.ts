@@ -2,6 +2,7 @@ import { NextResponse } from "next/server";
 import { z } from "zod";
 import { prisma, writeAudit } from "@jobpilot/db";
 import { requireUserRequest } from "@/lib/guard";
+import { requireStepUp } from "@/lib/step-up";
 
 export async function GET(req: Request) {
   const guarded = await requireUserRequest(req);
@@ -23,6 +24,8 @@ const putSchema = z.object({
   killSwitch: z.boolean().optional(),
   // Auto-Pilot cannot unlock a portal while this is off (I3).
   allowSubmit: z.boolean().optional(),
+  /** Required when the change enables unattended submission. */
+  currentPassword: z.string().min(1).max(200).optional(),
 });
 
 export async function PUT(req: Request) {
@@ -51,9 +54,20 @@ export async function PUT(req: Request) {
     create: { userId },
   });
 
+  const { currentPassword, ...updates } = parsed.data;
+  // Step-up only when the change makes unattended submission possible: turning
+  // allowSubmit on, or moving into AUTOPILOT. Safety-off changes stay one click
+  // so a stolen session cannot be used to make the account *less* safe either.
+  const enablingSubmit = updates.allowSubmit === true && !before.allowSubmit;
+  const enablingAutopilot = updates.mode === "AUTOPILOT" && before.mode !== "AUTOPILOT";
+  if (enablingSubmit || enablingAutopilot) {
+    const denied = await requireStepUp(userId, currentPassword);
+    if (denied) return denied;
+  }
+
   const after = await prisma.settings.update({
     where: { userId },
-    data: parsed.data,
+    data: updates,
   });
 
   await writeAudit({

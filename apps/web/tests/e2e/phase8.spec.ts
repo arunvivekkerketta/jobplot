@@ -4,6 +4,7 @@ import path from "node:path";
 import { approveCoPilotApplications } from "./trust";
 
 const MOCK = process.env.MOCK_ATS_URL ?? "http://localhost:4600";
+const ADMIN_PASSWORD = "jobpilot-admin";
 const stamp = Date.now();
 const fixturePath = path.resolve(__dirname, "../../../../fixtures/sample-resume.json");
 
@@ -128,6 +129,7 @@ test("gate 8.1-8.4: the scheduled tick submits for opted-in users only", async (
       killSwitch: false,
       dailyCap: 25,
       matchThreshold: 50,
+      currentPassword: ADMIN_PASSWORD,
     },
   });
   expect(base.status()).toBe(200);
@@ -138,7 +140,7 @@ test("gate 8.1-8.4: the scheduled tick submits for opted-in users only", async (
   expect(
     (
       await page.request.post("/api/autopilot", {
-        data: { action: "unlock", portal: "manual" },
+        data: { action: "unlock", portal: "manual", currentPassword: ADMIN_PASSWORD },
       })
     ).status(),
   ).toBe(200);
@@ -151,7 +153,9 @@ test("gate 8.1-8.4: the scheduled tick submits for opted-in users only", async (
 
   await page.request.post(`${MOCK}/__reset`);
 
-  const auto = await page.request.put("/api/settings", { data: { mode: "AUTOPILOT" } });
+  const auto = await page.request.put("/api/settings", {
+    data: { mode: "AUTOPILOT", currentPassword: ADMIN_PASSWORD },
+  });
   expect(auto.status()).toBe(200);
 
   // Gate 8.4: the kill switch removes the user from the schedule entirely, so
@@ -193,6 +197,7 @@ test("gate 8.5: mode and allowSubmit are editable from Settings", async ({ page 
   const allowSubmit = page.getByTestId("allow-submit");
   if (!(await allowSubmit.isChecked())) await allowSubmit.check();
   await page.getByTestId("kill-switch").uncheck();
+  await page.getByTestId("settings-password").fill(ADMIN_PASSWORD);
   await page.getByRole("button", { name: "Save settings" }).click();
   await expect(page.getByTestId("settings-saved")).toBeVisible({ timeout: 20_000 });
 

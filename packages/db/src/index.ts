@@ -925,6 +925,61 @@ export type PasswordChangeResult =
   | { status: "UNKNOWN_USER" };
 
 /**
+ * One throttled password check shared by every step-up path. Failures count
+ * against the same per-address login lockout, so a stolen session cannot turn
+ * any of these endpoints into an unthrottled password oracle.
+ */
+async function checkPassword(
+  user: { id: string; email: string; passwordHash: string },
+  password: string,
+): Promise<"OK" | "WRONG_PASSWORD" | "LOCKED"> {
+  if (isLoginLocked(await recentFailedLogins(user.email, LOGIN_FAILURE_WINDOW_MINUTES))) {
+    return "LOCKED";
+  }
+  if (!(await verifyPassword(user.passwordHash, password))) {
+    await recordLoginAttempt(user.email, false);
+    return "WRONG_PASSWORD";
+  }
+  await recordLoginAttempt(user.email, true);
+  return "OK";
+}
+
+export type ReauthResult =
+  | { status: "OK" }
+  | { status: "WRONG_PASSWORD" }
+  | { status: "LOCKED" }
+  | { status: "UNKNOWN_USER" };
+
+/**
+ * Step-up re-authentication for a sensitive action in an already-signed-in
+ * session (enabling submissions, switching to AUTOPILOT, unlocking a portal).
+ * Throttled and audited like the change-password path (gate 35).
+ */
+export async function reauthenticate(input: {
+  userId: string;
+  password: string;
+}): Promise<ReauthResult> {
+  const user = await prisma.user.findUnique({
+    where: { id: input.userId },
+    select: { id: true, email: true, passwordHash: true },
+  });
+  if (!user) return { status: "UNKNOWN_USER" };
+
+  const result = await checkPassword(user, input.password);
+  if (result === "WRONG_PASSWORD") {
+    await writeAudit({
+      actor: "USER",
+      action: "auth.reauthenticate.failed",
+      entityType: "User",
+      entityId: user.id,
+      actorUserId: user.id,
+      payload: { reason: "step-up reauthentication failed" },
+    });
+  }
+  return { status: result };
+}
+
+/**
  * Rotates a password after re-authenticating with the current one. The new value
  * is hashed with argon2 (never copied or encrypted), and `sessionVersion` is
  * bumped in the same transaction so every JWT issued earlier stops being
@@ -949,15 +1004,9 @@ export async function changePassword(input: {
   });
   if (!user) return { status: "UNKNOWN_USER" };
 
-  // Too many recent failures: refuse without touching the password, so the
-  // endpoint cannot be used as a fast oracle (same policy as sign-in).
-  if (isLoginLocked(await recentFailedLogins(user.email, LOGIN_FAILURE_WINDOW_MINUTES))) {
-    return { status: "LOCKED" };
-  }
-
-  const reauthenticated = await verifyPassword(user.passwordHash, input.currentPassword);
-  if (!reauthenticated) {
-    await recordLoginAttempt(user.email, false);
+  const check = await checkPassword(user, input.currentPassword);
+  if (check === "LOCKED") return { status: "LOCKED" };
+  if (check === "WRONG_PASSWORD") {
     await writeAudit({
       actor: "USER",
       action: "password.change.failed",
@@ -968,10 +1017,6 @@ export async function changePassword(input: {
     });
     return { status: "WRONG_PASSWORD" };
   }
-
-  // Mirrors sign-in: a successful re-authentication is recorded, so the attempt
-  // history stays one table rather than two competing counters.
-  await recordLoginAttempt(user.email, true);
 
   const passwordHash = await hashPassword(input.newPassword);
   return prisma.$transaction(async (tx) => {

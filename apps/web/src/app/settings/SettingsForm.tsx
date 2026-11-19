@@ -42,6 +42,7 @@ export default function SettingsForm({ initial }: { initial: SettingsData }) {
   const [dailyCap, setDailyCap] = useState(String(initial.dailyCap));
   const [matchThreshold, setMatchThreshold] = useState(String(initial.matchThreshold));
   const [killSwitch, setKillSwitch] = useState(initial.killSwitch);
+  const [currentPassword, setCurrentPassword] = useState("");
   const [saved, setSaved] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [errors, setErrors] = useState<Record<string, string>>({});
@@ -74,6 +75,7 @@ export default function SettingsForm({ initial }: { initial: SettingsData }) {
           dailyCap: Number(dailyCap),
           matchThreshold: Number(matchThreshold),
           killSwitch,
+          ...(currentPassword ? { currentPassword } : {}),
         }),
       });
       if (res.ok) {
@@ -185,6 +187,26 @@ export default function SettingsForm({ initial }: { initial: SettingsData }) {
             {errors.matchThreshold}
           </p>
         )}
+      </div>
+
+      <div>
+        <label htmlFor="settings-password" className="mb-1 block text-sm font-medium">
+          Current password
+        </label>
+        <input
+          id="settings-password"
+          type="password"
+          autoComplete="current-password"
+          data-testid="settings-password"
+          className="input"
+          aria-describedby="settings-password-help"
+          value={currentPassword}
+          onChange={(e) => setCurrentPassword(e.target.value)}
+        />
+        <p id="settings-password-help" className="mt-1 text-xs text-neutral-600">
+          Required to turn allowSubmit on or switch to AUTOPILOT. Other changes
+          save without it.
+        </p>
       </div>
 
       <div className="flex items-center justify-between gap-4">

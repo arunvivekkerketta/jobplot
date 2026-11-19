@@ -3889,3 +3889,59 @@ $ pnpm test
  Tasks:    8 successful, 8 total
 TEST_EXIT=0
 ```
+
+## Gate 35: step-up re-authentication for unattended submission
+
+### Contract
+
+A stolen session cookie must not be enough to turn JobPilot loose. Three actions now
+require the account password again, sent as `currentPassword` in the request body:
+
+- `PUT /api/settings` with `allowSubmit: true` while submissions are off;
+- `PUT /api/settings` with `mode: "AUTOPILOT"` while the mode is anything else;
+- `POST /api/autopilot {action:"unlock"}` for any portal.
+
+Safety-off changes (`allowSubmit: false`, `mode: "COPILOT"`, locking a portal, the kill
+switch, caps and thresholds) still save without it, so a stolen session cannot be used to
+lock the real owner out of their own safety controls either.
+
+`reauthenticate({userId, password})` in `@jobpilot/db` shares `checkPassword` with the
+password-change path: the same `LoginAttempt` window, the same five-failure lockout and
+the same 15-minute lock. Failures write `auth.reauthenticate.failed`; the route maps
+`WRONG_PASSWORD` to 403, `LOCKED` to 429 with `Retry-After`, and a missing password to 403.
+The password is destructured out before the Prisma update and never stored or logged.
+
+The Settings form and the portal list each gained a current-password field; unlock stays
+disabled until it is filled. E2E callers that enable submissions or unlock a portal now
+supply the fixture password.
+
+### Real output
+
+```
+$ pnpm --filter @jobpilot/db exec vitest run test/password.test.ts
+ Test Files  1 passed (1)
+      Tests  8 passed (8)
+DB_EXIT=0
+
+$ pnpm --filter @jobpilot/web exec vitest run test/stepUp.test.ts
+ Test Files  1 passed (1)
+      Tests  5 passed (5)
+WEB_TEST_EXIT=0
+
+$ pnpm --filter @jobpilot/web exec playwright test tests/e2e/phase1.spec.ts tests/e2e/phase4-approve.spec.ts tests/e2e/phase7.spec.ts tests/e2e/phase8.spec.ts --reporter=line
+  14 passed (2.4m)
+E2E_EXIT=0
+
+$ pnpm lint
+LINT_EXIT=0
+
+$ pnpm typecheck
+ Tasks:    10 successful, 10 total
+TYPECHECK_EXIT=0
+
+$ pnpm test
+ Test Files  14 passed (14)   (@jobpilot/db, 60 tests)
+ Test Files  6 passed (6)     (@jobpilot/web, 38 tests)
+ Tasks:    8 successful, 8 total
+TEST_EXIT=0
+```

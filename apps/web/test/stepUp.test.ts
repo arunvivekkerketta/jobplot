@@ -1,0 +1,143 @@
+import { beforeEach, describe, expect, it, vi } from "vitest";
+
+const state = vi.hoisted(() => ({
+  reauthenticate: vi.fn(),
+  requireUserRequest: vi.fn(),
+  settingsUpsert: vi.fn(),
+  settingsUpdate: vi.fn(),
+  writeAudit: vi.fn(),
+  updatePortal: vi.fn(),
+}));
+
+vi.mock("@/lib/guard", () => ({ requireUserRequest: state.requireUserRequest }));
+vi.mock("@/lib/in-process-worker", () => ({ ensureInProcessRunWorker: vi.fn() }));
+vi.mock("@/lib/cron-secret", () => ({
+  isCronRequest: vi.fn(() => false),
+  readCronSecret: vi.fn(() => null),
+}));
+vi.mock("@jobpilot/autopilot/queue", () => ({ enqueueAutopilotRun: vi.fn() }));
+vi.mock("@jobpilot/autopilot", () => ({
+  BrowserUnavailableError: class BrowserUnavailableError extends Error {},
+  loadAutopilotStatus: vi.fn(),
+  runScheduledTick: vi.fn(),
+  updatePortal: state.updatePortal,
+}));
+vi.mock("@jobpilot/db", () => ({
+  reauthenticate: state.reauthenticate,
+  createAutopilotRun: vi.fn(),
+  failAutopilotRun: vi.fn(),
+  writeAudit: state.writeAudit,
+  prisma: { settings: { upsert: state.settingsUpsert, update: state.settingsUpdate } },
+}));
+
+import { PUT as updateSettings } from "@/app/api/settings/route";
+import { POST as autopilotAction } from "@/app/api/autopilot/route";
+
+function request(path: string, body: unknown): Request {
+  return new Request(`http://localhost:3000${path}`, {
+    method: "POST",
+    headers: { host: "localhost:3000", origin: "http://localhost:3000", "content-type": "application/json" },
+    body: JSON.stringify(body),
+  });
+}
+
+beforeEach(() => {
+  vi.clearAllMocks();
+  state.requireUserRequest.mockResolvedValue({ userId: "user_1" });
+  state.settingsUpsert.mockResolvedValue({
+    userId: "user_1",
+    mode: "COPILOT",
+    allowSubmit: false,
+  });
+  state.settingsUpdate.mockResolvedValue({ userId: "user_1" });
+  state.updatePortal.mockResolvedValue({ ok: true, portal: "manual", unlocked: true });
+});
+
+describe("settings step-up", () => {
+  it("refuses to enable allowSubmit without the current password", async () => {
+    const response = await updateSettings(
+      request("/api/settings", { allowSubmit: true }),
+    );
+    expect(response.status).toBe(403);
+    expect(state.reauthenticate).not.toHaveBeenCalled();
+    expect(state.settingsUpdate).not.toHaveBeenCalled();
+  });
+
+  it("refuses a wrong password and a locked account", async () => {
+    state.reauthenticate.mockResolvedValueOnce({ status: "WRONG_PASSWORD" });
+    const wrong = await updateSettings(
+      request("/api/settings", { allowSubmit: true, currentPassword: "nope" }),
+    );
+    expect(wrong.status).toBe(403);
+    expect(state.settingsUpdate).not.toHaveBeenCalled();
+
+    state.reauthenticate.mockResolvedValueOnce({ status: "LOCKED" });
+    const locked = await updateSettings(
+      request("/api/settings", { allowSubmit: true, currentPassword: "nope" }),
+    );
+    expect(locked.status).toBe(429);
+    expect(locked.headers.get("retry-after")).toBe(String(15 * 60));
+  });
+
+  it("applies the change after a correct password and never stores it", async () => {
+    state.reauthenticate.mockResolvedValue({ status: "OK" });
+    const response = await updateSettings(
+      request("/api/settings", { allowSubmit: true, currentPassword: "correct" }),
+    );
+    expect(response.status).toBe(200);
+    expect(state.settingsUpdate).toHaveBeenCalledWith({
+      where: { userId: "user_1" },
+      data: { allowSubmit: true },
+    });
+  });
+
+  it("requires step-up for AUTOPILOT but not for safety-off changes", async () => {
+    const auto = await updateSettings(request("/api/settings", { mode: "AUTOPILOT" }));
+    expect(auto.status).toBe(403);
+
+    state.settingsUpsert.mockResolvedValue({ mode: "AUTOPILOT", allowSubmit: true });
+    const off = await updateSettings(
+      request("/api/settings", { allowSubmit: false, mode: "COPILOT" }),
+    );
+    expect(off.status).toBe(200);
+    expect(state.reauthenticate).not.toHaveBeenCalled();
+  });
+});
+
+describe("portal unlock step-up", () => {
+  it("requires a password to unlock but not to lock", async () => {
+    const missing = await autopilotAction(
+      request("/api/autopilot", { action: "unlock", portal: "manual" }),
+    );
+    expect(missing.status).toBe(422);
+    expect(state.updatePortal).not.toHaveBeenCalled();
+
+    state.reauthenticate.mockResolvedValueOnce({ status: "WRONG_PASSWORD" });
+    const wrong = await autopilotAction(
+      request("/api/autopilot", {
+        action: "unlock",
+        portal: "manual",
+        currentPassword: "nope",
+      }),
+    );
+    expect(wrong.status).toBe(403);
+    expect(state.updatePortal).not.toHaveBeenCalled();
+
+    state.reauthenticate.mockResolvedValueOnce({ status: "OK" });
+    const unlocked = await autopilotAction(
+      request("/api/autopilot", {
+        action: "unlock",
+        portal: "manual",
+        currentPassword: "correct",
+      }),
+    );
+    expect(unlocked.status).toBe(200);
+    expect(state.updatePortal).toHaveBeenCalledWith("user_1", "manual", true);
+
+    const locked = await autopilotAction(
+      request("/api/autopilot", { action: "lock", portal: "manual" }),
+    );
+    expect(locked.status).toBe(200);
+    expect(state.updatePortal).toHaveBeenCalledWith("user_1", "manual", false);
+  });
+});
