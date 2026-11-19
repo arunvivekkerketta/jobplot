@@ -269,31 +269,31 @@ test("gate 20h: the cron secret sweeps both accounts, not one", async ({ browser
 test("gate 20j: /audit lists the caller's rows and never another tenant's", async ({ browser, page }) => {
   await signIn(page, "admin@jobpilot.local", "jobpilot-admin");
   await importProfile(page);
-  const applicationId = await queueApplication(page, `audit-${stamp}`);
-  const ownerMarker = applicationId.slice(0, 8);
+
+  // A rendered document writes `document.render` with its id as the entity, so
+  // one call gives the owner a uniquely identifiable audit row.
+  const rendered = await page.request.post("/api/documents", { data: { format: "html" } });
+  expect(rendered.status(), await rendered.text()).toBe(200);
+  const ownerMarker = ((await rendered.json()) as { id: string }).id.slice(0, 8);
 
   const second = await browser.newContext();
   try {
     const secondPage = await second.newPage();
     await signInAsSecondTenant(secondPage);
 
-    // Give the second tenant an audit row of its own, so a page that renders no
-    // rows at all cannot be mistaken for a correctly scoped one.
+    // Its own row proves the page is not merely empty.
     const saved = await secondPage.request.put("/api/settings", { data: { dailyCap: 7 } });
     expect(saved.status(), await saved.text()).toBe(200);
 
     await secondPage.goto("/audit");
     const secondTable = secondPage.getByTestId("audit-table");
     await expect(secondTable).toContainText("settings.update");
-    // The owner queued an application, which wrote `application.create` with the
-    // application id as its entity. That id must not appear anywhere on this page.
     await expect(secondTable).not.toContainText(ownerMarker);
   } finally {
     await second.close();
   }
 
-  // Positive control: the owner's own audit page still shows the row, so the
-  // absence above is about ownership, not a page that never had the data.
+  // The owner still sees the row, so the absence above is ownership, not missing data.
   await page.goto("/audit");
   await expect(page.getByTestId("audit-table")).toContainText(ownerMarker);
 });

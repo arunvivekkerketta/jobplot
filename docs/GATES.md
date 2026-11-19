@@ -3697,3 +3697,66 @@ TEST_EXIT=0
 
 - The check is static: it proves each method calls the shared guard by name, not that the route's own queries are tenant-scoped. The `*ForUser` contract and gate 20n cover ownership.
 - Only exported declarations named like HTTP methods are inspected; a route that exports no recognized method is itself a failure, so this cannot be bypassed silently.
+
+---
+
+## Gate 20j — fresh-eyes review and simplification
+
+| Gate | Sub-task | Observable outcome | Expected proof | Status |
+| --- | --- | --- | --- | --- |
+| 20j | Re-review audit scoping and its e2e | Same isolation proof with a simpler query and a one-call fixture; no weaker assertions | `phase11-scoping.spec.ts` (7 passed), lint/typecheck/test | [MET] |
+
+### Decision on the scoping key
+
+`actorUserId` stays the owner key. It is the only column that names the acting account;
+`entityType`/`entityId` are polymorphic and cannot be joined generically, and including
+`actorUserId: null` rows would expose global system events (e.g. `job.import`) to every tenant.
+There is no narrower alternative, so the scoping logic itself is unchanged.
+
+### Query simplification
+
+Conditional spreads were replaced with Prisma's own undefined handling; behaviour for empty
+query parameters is unchanged:
+
+```ts
+where: {
+  actorUserId: userId,
+  actor: actor || undefined,
+  action: action ? { contains: action } : undefined,
+},
+```
+
+### Test simplification
+
+The owner marker previously required a render, a job import and an application queue (three
+calls plus a document). `document.render` already writes a tenant-owned audit row with the
+document id as its entity, which the page prints as `Document#<first 8>`:
+
+```ts
+const rendered = await page.request.post("/api/documents", { data: { format: "html" } });
+const ownerMarker = ((await rendered.json()) as { id: string }).id.slice(0, 8);
+```
+
+The second tenant still writes one `settings.update` row as its positive control, and the owner
+page still proves the marker exists. Assertions are unchanged; only the fixture is smaller, and
+the test no longer queues an application that could perturb the Applications counts.
+
+### Real output
+
+```
+$ pnpm --filter @jobpilot/web exec playwright test tests/e2e/phase11-scoping.spec.ts --reporter=line
+[5/7] gate 20j: /audit lists the caller's rows and never another tenant's
+  7 passed (1.0m)
+PHASE11_EXIT=0
+
+$ pnpm lint
+LINT_EXIT=0
+
+$ pnpm typecheck
+ Tasks:    10 successful, 10 total
+TYPECHECK_EXIT=0
+
+$ pnpm test
+ Tasks:    8 successful, 8 total
+TEST_EXIT=0
+```

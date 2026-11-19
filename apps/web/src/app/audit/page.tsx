@@ -11,15 +11,18 @@ export default async function AuditPage({
 }: {
   searchParams: Promise<{ actor?: string; action?: string }>;
 }) {
-  await requireUser();
+  const { userId } = await requireUser();
   const params = await searchParams;
   const actor = params.actor?.toUpperCase();
   const action = params.action?.toLowerCase();
 
   const rows = await prisma.auditLog.findMany({
     where: {
-      ...(actor ? { actor } : {}),
-      ...(action ? { action: { contains: action } } : {}),
+      // The account that acted owns the row; filtering on it keeps one tenant's
+      // trail out of another tenant's page (gate 20j).
+      actorUserId: userId,
+      actor: actor || undefined,
+      action: action ? { contains: action } : undefined,
     },
     orderBy: { at: "desc" },
     take: 200,
