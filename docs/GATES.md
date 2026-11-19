@@ -2955,3 +2955,43 @@ $ pnpm e2e → 41 passed (5.3m)
   compared byte-for-byte; equality with a nonexistent id is asserted on status and error message.
 - `approve` from the second session is refused before any browser work, so the run never reaches the
   stop checks; the mock-ATS count assertion is what shows nothing was sent.
+
+## Phase 30 — the Phase 29 spec, tightened
+
+A read-through of the scoping spec found four things that were doing work nobody needed, and one
+safety hole in the seed hook.
+
+| What changed | Why | Proof |
+| --- | --- | --- |
+| Settings save/restore deleted from the spec | queueing an application and reporting a result never read Settings, so the spec was mutating the shared account's switches and restoring them for no reason — a hazard with no gate behind it | spec passes with no `/api/settings` call at all |
+| Resume tailoring removed (recompute → resume-version → approve) | `POST /api/applications` only requires a job and the caller's own PDF; the tailored version is optional and the scoping gate never used it | queued row still `201`/`QUEUED`, three calls fewer |
+| Profile import moved from the import form to `POST /api/profile/import` | the form was three UI steps for data the API takes directly | one call, `200` |
+| Seed hook: one password hash, shared `ensureDefaultSettings` | the second account hashed its password twice and duplicated a twelve-line Settings block | `tsx src/seed.ts` output unchanged |
+| Seed hook: refuses to run outside `_e2e` | a fixture account with a published password must never exist in a real database; the guard makes that impossible instead of relying on the caller | `Error: E2E_SECOND_EMAIL is only honoured for an _e2e database; refusing to seed "jobpilot".` and `select count(*) … = 0` in the dev database |
+
+### Evidence
+
+```
+$ pnpm --filter @jobpilot/web exec playwright test tests/e2e/phase11-scoping.spec.ts --reporter=line
+  2 passed (34.4s)            # was 1.2m: one fewer UI flow, three fewer HTTP calls, no settings writes
+
+$ DATABASE_URL=…/jobpilot E2E_SECOND_EMAIL=… pnpm --filter @jobpilot/db exec tsx src/seed.ts
+Error: E2E_SECOND_EMAIL is only honoured for an _e2e database; refusing to seed "jobpilot".
+
+$ psql -c "select count(*) from \"User\" where email = 'second@jobpilot.local';"
+0                            # the refusal created nothing
+
+$ pnpm lint → 0    pnpm typecheck → 0
+$ pnpm --filter @jobpilot/db exec vitest run → 35 passed (35)
+```
+
+### Deviations and limits
+
+- The e2e database is still prepared by `scripts/e2e-db.mjs` exporting `E2E_SECOND_*` into the seed
+  process; the alternative — a separate fixture script — would duplicate `hashPassword` and the
+  Settings defaults, which is what the shared `seedAccount` helper now avoids.
+- The second account's credentials are written twice: once in `e2e-db.mjs` and once in the spec. That
+  matches how the admin fixture already works (hardcoded in every spec); sharing them would couple
+  the spec to a script that is not part of its runtime.
+- Only the affected spec and the db package were rerun. The full Playwright suite was not repeated for
+  a change confined to one spec and the e2e seed.
