@@ -27,14 +27,17 @@ export default async function ApplicationsPage({
 }: {
   searchParams: Promise<{ status?: string }>;
 }) {
-  await requireUser();
+  const { userId } = await requireUser();
   const { status } = await searchParams;
   const filter = STATUSES.includes(status as (typeof STATUSES)[number])
     ? (status as (typeof STATUSES)[number])
     : undefined;
 
+  // The page is a server component, so it must apply the same owner predicate as
+  // the API: rendering every tenant's rows here would be a direct cross-account
+  // read even though `/api/applications` is scoped.
   const applications = await prisma.application.findMany({
-    where: filter ? { status: filter } : {},
+    where: { userId, ...(filter ? { status: filter } : {}) },
     orderBy: { id: "desc" },
     take: 50,
     include: {
@@ -43,7 +46,13 @@ export default async function ApplicationsPage({
     },
   });
 
-  const counts = await prisma.application.groupBy({ by: ["status"], _count: { _all: true } });
+  // The aggregates are a second leak surface: a global groupBy tells one tenant
+  // how many applications every other tenant has in each status.
+  const counts = await prisma.application.groupBy({
+    by: ["status"],
+    where: { userId },
+    _count: { _all: true },
+  });
   const countFor = (wanted: string): number =>
     counts.find((entry) => entry.status === wanted)?._count._all ?? 0;
 

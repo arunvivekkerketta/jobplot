@@ -3222,3 +3222,419 @@ $ pnpm --filter @jobpilot/web exec playwright test tests/e2e/phase7.spec.ts --re
   CASCADE` would silently delete evidence.
 - `apps/web/src/app/audit/page.tsx` still lists rows by actor/action only; it was not changed, because the
   request was about per-account queries and the history list.
+
+---
+
+## Gate 20h — the verified cron secret still sweeps every account
+
+| Gate | Sub-task | Observable outcome | Expected proof | Status |
+| --- | --- | --- | --- | --- |
+| 20h | Cross-account sweep over HTTP with the real secret | `POST /api/autopilot {action:"tick"}` with a valid `x-cron-secret` answers `scope: "all"` and counts both seeded accounts; the same endpoint without it stays scoped (20g) | `tests/e2e/phase11-scoping.spec.ts` gate 20h, 5/5 cases passed | [MET] |
+
+### What changed
+
+- `apps/web/playwright.config.ts` pins `AUTOPILOT_CRON_SECRET` on the test web server to
+  `e2e-cron-secret-not-for-production`, so the header path is exercised with a real configured secret
+  rather than an unset one.
+- The new case signs in as both seeded tenants and reads `GET /api/autopilot` for each, which
+  materialises both `Settings` rows the sweep counts. It then presents the pinned secret as
+  `x-cron-secret` from the first account's session and asserts `scope: "all"`, `considered: 2`,
+  `due: 0` and `users: []` (neither account is AUTOPILOT with an unlocked portal).
+- Exactly two considered is what proves the sweep did not collapse back to the caller: a scoped tick
+  would report `scope: "user"` and `considered: 1` (gate 20g).
+
+### Real output
+
+```
+$ pnpm --filter @jobpilot/web exec playwright test tests/e2e/phase11-scoping.spec.ts --reporter=line
+[e2e] database postgresql://jobpilot:***@localhost:55432/jobpilot_e2e on http://localhost:3100
+
+Running 5 tests using 1 worker
+
+[e2e] database postgresql://jobpilot:***@localhost:55432/jobpilot_e2e on http://localhost:3100
+
+[1/5] tests\e2e\phase11-scoping.spec.ts:86:5 › gate 20a/20b: another account's application is 404 over HTTP for result and approve
+[2/5] tests\e2e\phase11-scoping.spec.ts:146:5 › gate 20c: approving another account's application never reaches the browser
+[3/5] tests\e2e\phase11-scoping.spec.ts:179:5 › gate 20g: a signed-in account ticks its own schedule, never another tenant's
+[4/5] tests\e2e\phase11-scoping.spec.ts:228:5 › gate 20h: the cron secret sweeps both accounts, not one
+[5/5] tests\e2e\phase11-scoping.spec.ts:269:5 › gate 20d/20e/20f: another account's document, resume version and run are 404 over HTTP
+  5 passed (41.4s)
+E2E_EXIT=0
+```
+
+```
+$ pnpm lint
+LINT_EXIT=0
+
+$ pnpm typecheck
+ Tasks:    10 successful, 10 total
+Cached:    9 cached, 10 total
+  Time:    4.365s 
+TYPECHECK_EXIT=0
+```
+
+### Deviations and limits
+
+- The web server logged Node's `DEP0190` warning about `shell: true` in the database bootstrap; it is
+  pre-existing, unrelated to this case, and did not fail the run.
+- The sweep was proved with neither tenant due, so `users` is empty by design. The case proves both
+  accounts were counted, not that either was executed; the execution path is covered by
+  `packages/autopilot/test/scheduled.test.ts`.
+
+---
+
+## Gate 20i — a password change revokes an existing session
+
+| Gate | Sub-task | Observable outcome | Expected proof | Status |
+| --- | --- | --- | --- | --- |
+| 20i | Rotation kills cookies already issued | A cookie jar signed in before the change gets `401` and a page navigation redirects to `/login`; the same is true for the session that performed the change; the new password signs in | `tests/e2e/phase12-auth-revocation.spec.ts`, 1/1 passed | [MET] |
+
+### What changed
+
+- `apps/web/tests/e2e/phase12-auth-revocation.spec.ts` signs the second seeded tenant into two
+  independent contexts, rotates the password through `/api/password/change` from one of them, and then
+  re-uses the other context's stale cookie: `GET /api/applications` is `401` and `/applications` lands
+  on `/login`. The rotating context is revoked too, and a fresh sign-in with the new password works.
+- The spec restores the fixture password in `finally` (best-effort recovery included), so the shared
+  seeded account stays usable when an assertion fails mid-test.
+- No production behaviour was added: `changePassword` and `consumePasswordResetToken` already increment
+  `User.sessionVersion`, and the `jwt` callback already returns `null` when the token's `sv` is stale.
+
+### Real output
+
+```
+$ pnpm --filter @jobpilot/web exec playwright test tests/e2e/phase12-auth-revocation.spec.ts --reporter=line
+[e2e] database postgresql://jobpilot:***@localhost:55432/jobpilot_e2e on http://localhost:3100
+Running 1 test using 1 worker
+[1/1] tests\e2e\phase12-auth-revocation.spec.ts:45:5 › a password change kills the session that was already signed in
+  1 passed (24.0s)
+E2E_AUTH_EXIT=0
+
+$ pnpm --filter @jobpilot/web exec playwright test tests/e2e/phase11-scoping.spec.ts --reporter=line
+  5 passed (41.0s)
+E2E_PHASE11_EXIT=0
+
+$ pnpm lint
+LINT_EXIT=0
+
+$ pnpm typecheck
+ Tasks:    10 successful, 10 total
+TYPECHECK_EXIT=0
+
+$ pnpm test
+ Tasks:    8 successful, 8 total
+TEST_EXIT=0
+```
+
+### Deviations and limits
+
+- The e2e rotation uses the second seeded tenant, not the admin account, so the other specs' fixture is
+  untouched; the password is restored before the test ends.
+- `pnpm test` replayed cached db/autopilot results because no source under those packages changed; the
+  web unit suite ran fresh (27 passed), including the `jwt` revocation cases.
+- The reset path shares the same version bump, but this spec exercises the change path only; reset
+  redemption is covered by `packages/db/test/password.test.ts`.
+
+---
+
+## Gate 20j — the audit page is scoped to the caller
+
+| Gate | Sub-task | Observable outcome | Expected proof | Status |
+| --- | --- | --- | --- | --- |
+| 20j | One tenant cannot read another's audit rows | The second tenant's `/audit` shows its own `settings.update` row and never the owner's `application.create` entity; the owner's page does show it | `tests/e2e/phase11-scoping.spec.ts` gate 20j, 6/6 passed | [MET] |
+
+### What changed
+
+- `apps/web/src/app/audit/page.tsx` now resolves the session with `requireUser()` and filters
+  `prisma.auditLog.findMany` by `actorUserId: userId`, alongside the existing actor/action filters.
+  It uses the column rather than inferring an owner from `entityId`, whose meaning depends on
+  `entityType`.
+- The new case gives the second tenant its own audit row (`PUT /api/settings` → `settings.update`) so
+  an empty page cannot pass as a scoped one, then asserts the owner's application id prefix is absent.
+  The owner's page is the positive control for the same id.
+
+### Real output
+
+```
+$ pnpm --filter @jobpilot/web exec playwright test tests/e2e/phase11-scoping.spec.ts --reporter=line
+[e2e] database postgresql://jobpilot:***@localhost:55432/jobpilot_e2e on http://localhost:3100
+Running 6 tests using 1 worker
+[5/6] tests\e2e\phase11-scoping.spec.ts:269:5 › gate 20j: /audit lists the caller's rows and never another tenant's
+  6 passed (48.1s)
+E2E_EXIT=0
+
+$ pnpm lint
+LINT_EXIT=0
+
+$ pnpm typecheck
+ Tasks:    10 successful, 10 total
+TYPECHECK_EXIT=0
+
+$ pnpm test
+ Tasks:    8 successful, 8 total
+TEST_EXIT=0
+```
+
+### Deviations and limits
+
+- Rows with `actorUserId` NULL (global `job.import` batches and similar system rows) no longer appear
+  on any account's audit page. That is the strict reading of "the caller's rows"; an operator view for
+  global rows would need a role model rather than another query tweak.
+- The page still shows payloads verbatim for the caller's own rows; no redaction change was made.
+- `pnpm test` replayed cached package results because only `apps/web` changed; the web suite ran fresh
+  (27 passed).
+
+---
+
+## Gate 20k — the actorUserId convention cannot silently regress
+
+| Gate | Sub-task | Observable outcome | Expected proof | Status |
+| --- | --- | --- | --- | --- |
+| 20k | New owner-bearing audit writes must name the account | The suite fails, naming file/action/line, when `actorUserId` is removed from an audited write for `Settings`, `Application`, `Profile`, `AnswerBankEntry`, `Document`, `ResumeVersion`, `GapReport`, `AutopilotRun` or `User` | `packages/db/test/auditAttribution.test.ts`, 3 passed; mutation control failed with the exact site | [MET] |
+
+### What changed
+
+- The new test walks `packages/*/src` and `apps/*/src`, finds every `writeAudit({...})` and
+  `auditLog.create({...})`, and requires `actorUserId` when the literal `entityType` is owner-bearing.
+  A non-literal argument or entity type must carry a reasoned, self-invalidating exemption; stale
+  exemptions fail the suite too, and a sanity check fails if the walker finds too few sites.
+- Exemptions: the single `writeAudit` implementation (types the input; callers are scanned) and the
+  two LLM audit adapters (they forward `entityType: "LLM"` call rows, which have no owner).
+- The scan immediately found two real omissions in `packages/autopilot/src/index.ts`
+  (`application.approve`, `application.approve.failed`), now writing `actorUserId: userId`.
+
+### Real output
+
+```
+$ cd packages/db && pnpm exec vitest run test/auditAttribution.test.ts
+ ✓ test/auditAttribution.test.ts (3 tests) 3ms
+ Test Files  1 passed (1)
+      Tests  3 passed (3)
+ATTRIBUTION_EXIT=0
+
+$ mutation control — removed actorUserId from application.approve
+ × has actorUserId on each owner-bearing write, or a reasoned exemption
+   → expected [ Array(1) ] to deeply equal []
+   + "packages/autopilot/src/index.ts::Application:application.approve (line 788)"
+ Tests  1 failed | 2 passed (3)
+ MUTATION_EXIT=1
+
+(reverted; rerun)
+$ pnpm --filter @jobpilot/db test
+ Test Files  12 passed (12)
+      Tests  51 passed (51)
+DB_TEST_EXIT=0
+
+$ pnpm lint
+LINT_EXIT=0
+
+$ pnpm typecheck
+ Tasks:    10 successful, 10 total
+TYPECHECK_EXIT=0
+
+$ pnpm test
+ Tasks:    8 successful, 8 total
+TEST_EXIT=0
+```
+
+### Deviations and limits
+
+- The guard is static and heuristic: it polices literal call sites. A future helper that builds an
+  audit entry elsewhere and forwards it must be exempted with a reason, which is the intended pressure.
+- It does not prove the value passed is the *right* account; it proves one is named. The ownership
+  mapping itself is covered by `auditActor.test.ts` against the shipped backfill SQL.
+
+---
+
+## Gate 20l — failed re-authentication is rate-limited by the login lockout
+
+| Gate | Sub-task | Observable outcome | Expected proof | Status |
+| --- | --- | --- | --- | --- |
+| 20l | A stolen session cannot brute-force the current password | After `LOGIN_FAILURE_LIMIT` wrong attempts, even the correct password answers `LOCKED`; the password and session version stay unchanged; the endpoint answers HTTP 429 with `Retry-After` | `packages/db/test/password.test.ts` (7 passed) and `apps/web/test/passwordChangeRoute.test.ts` (2 passed) | [MET] |
+
+### What changed
+
+- `changePassword` now loads the account's email and checks
+  `isLoginLocked(recentFailedLogins(email, LOGIN_FAILURE_WINDOW_MINUTES))` before verifying anything.
+  A wrong current password calls `recordLoginAttempt(email, false)` (same table and policy as sign-in),
+  and a successful re-authentication records an `ok` attempt. A new `LOCKED` outcome leaves the hash
+  and `sessionVersion` untouched and writes no success audit.
+- `POST /api/password/change` maps `LOCKED` to `429` with
+  `Retry-After: LOGIN_FAILURE_WINDOW_MINUTES * 60` and `Cache-Control: no-store`.
+- `packages/db/test/password.test.ts` asserts five failures, then a refused correct password, unchanged
+  hash/version, exactly five failure rows and no success audit, then recovery once the window is aged
+  past. `apps/web/test/passwordChangeRoute.test.ts` asserts the 429/`Retry-After` mapping and the
+  existing 403/200 branches.
+
+### Real output
+
+```
+$ cd packages/db && pnpm exec vitest run test/password.test.ts
+ ✓ test/password.test.ts (7 tests) 332ms
+   ✓ locks re-authentication after the sign-in failure limit  323ms
+PASSWORD_TEST_EXIT=0
+
+$ pnpm --filter @jobpilot/web test
+ ✓ test/passwordChangeRoute.test.ts (2 tests) 11ms
+ Test Files  4 passed (4)
+      Tests  29 passed (29)
+WEB_TEST_EXIT=0
+
+$ pnpm --filter @jobpilot/db test
+ Test Files  12 passed (12)
+      Tests  52 passed (52)
+DB_TEST_EXIT=0
+
+$ pnpm lint
+LINT_EXIT=0
+
+$ pnpm typecheck
+ Tasks:    10 successful, 10 total
+TYPECHECK_EXIT=0
+
+$ pnpm test
+ Tasks:    8 successful, 8 total
+TEST_EXIT=0
+```
+
+### Deviations and limits
+
+- The counters are shared with sign-in by design: repeated failed re-authentication also locks password
+  sign-in for the window, and an already locked sign-in refuses re-authentication. That is the requested
+  reuse of the existing policy.
+- The check happens before recording, so a burst of truly concurrent attempts could slightly exceed the
+  limit before the sixth reads the failures; sequential brute force is stopped at five.
+
+---
+
+## Gate 20m — redeeming a reset link revokes a session signed in before the reset
+
+| Gate | Sub-task | Observable outcome | Expected proof | Status |
+| --- | --- | --- | --- | --- |
+| 20m | Reset redemption revokes pre-existing sessions, not only the change-password path | A cookie jar signed in before the reset gets 401 from `/api/applications` and a redirect to `/login`; the link is single use; the reset password signs in; the pre-reset cookie stays dead after the fixture is restored | `apps/web/tests/e2e/phase13-reset-revocation.spec.ts` (1 passed); phase 11–13 together (8 passed) | [MET] |
+
+### What changed
+
+- `apps/web/tests/e2e/phase13-reset-revocation.spec.ts` signs the second tenant into one cookie jar, then
+  issues a **real** token by running the shipped operator CLI (`pnpm --filter @jobpilot/db auth:reset`)
+  against the e2e database. The token is redeemed through the public `POST /api/password/reset` with no
+  session presented, a replay is asserted to answer 400, and the pre-reset jar is checked at the API
+  (401) and on navigation (`/login`). The reset password then signs in, the seeded password is restored
+  through the change-password path, and the pre-reset cookie is asserted dead again (revocation is
+  monotonic even after the restore bumps the version once more).
+- `apps/web/playwright.config.ts` exposes the e2e database URL as `metadata.e2eDatabaseUrl`, so the CLI
+  child process targets the same database the web server uses without reading a developer `.env`.
+
+### Real output
+
+```
+$ pnpm --filter @jobpilot/web exec playwright test tests/e2e/phase13-reset-revocation.spec.ts --reporter=line
+[1/1] tests\e2e\phase13-reset-revocation.spec.ts:67:5 › a redeemed reset link kills the session that was already signed in
+  1 passed (22.0s)
+E2E_EXIT=0
+
+$ pnpm --filter @jobpilot/web exec playwright test tests/e2e/phase11-scoping.spec.ts tests/e2e/phase12-auth-revocation.spec.ts tests/e2e/phase13-reset-revocation.spec.ts --reporter=line
+  8 passed (1.1m)
+E2E_ALL_EXIT=0
+
+$ pnpm lint
+LINT_EXIT=0
+
+$ pnpm typecheck
+ Tasks:    10 successful, 10 total
+TYPECHECK_EXIT=0
+```
+
+### Deviations and limits
+
+- The token is obtained by shelling out to the operator CLI, which is the only issuance path in this
+  stack (there is no mail transport). The spec therefore depends on `pnpm`/`tsx` being runnable from the
+  Playwright process and on the `metadata` URL; it does not test link delivery.
+- `execFileSync` uses `shell: true` on Windows to reach the `pnpm` shim, which emits the existing
+  `DEP0190` deprecation warning on stderr. It does not affect the result.
+
+---
+
+## Gate 20n — the Applications page, list and aggregates, is tenant-scoped
+
+| Gate | Sub-task | Observable outcome | Expected proof | Status |
+| --- | --- | --- | --- | --- |
+| 20n | Server-rendered `/applications` lists and counts only the caller's rows | The second tenant never sees the owner's application; all five displayed counters equal that tenant's own API-derived counts; a new row moves only its own counter | `apps/web/tests/e2e/phase11-scoping.spec.ts` gate 20n (7 passed) | [MET] |
+
+### What changed
+
+- `apps/web/src/app/applications/page.tsx` previously called `requireUser()` and ignored the id:
+  `application.findMany({ where: filter ? { status } : {} })` and a global `groupBy` rendered and
+  aggregated every tenant's rows. Both now carry `userId`. The page is a server component, so this was
+  a live cross-account read even though `/api/applications` was already scoped.
+- The new e2e signs in as the owner and the second tenant in separate cookie jars. The second tenant's
+  page must not contain the owner's job marker, and each of `count-queued`, `count-running`,
+  `count-paused`, `count-submitted`, `count-error` must equal counts derived from that tenant's own
+  `/api/applications` response. The owner has at least one QUEUED row, so a global aggregate would
+  produce a mismatch instead of zero matching zero. The second tenant then queues its own application
+  and only its QUEUED counter advances; the owner's page still hides it and still equals its own rows.
+- Gate 20j (`/audit` scoped by `actorUserId`) was re-run in the same suite and passed unchanged.
+
+### Mutation control
+
+Removing only the list predicate from `applications/page.tsx`:
+
+```
+where: { ...(filter ? { status: filter } : {}) },
+```
+
+made gate 20n fail exactly at the cross-tenant assertion:
+
+```
+Error: expect(locator).not.toContainText(expected) failed
+Locator: getByTestId('applications-page')
+Expected substring: not "page-admin-1795103242397"
+Received string: "...Queued 0Running 0Paused 0Submitted 0Error 0...Scoping page-admin-1795103242397NimbusPay1 action(s)CREATED this minuteQUEUEDCOPILOTmanual–PostingApprove and send"
+MUTATION_EXIT=1
+```
+
+The file was restored and both predicates verified present (`where: { userId, ...` and
+`where: { userId }`) before the final run.
+
+### Real output
+
+```
+$ pnpm --filter @jobpilot/web exec playwright test tests/e2e/phase11-scoping.spec.ts --reporter=line
+[5/7] gate 20j: /audit lists the caller's rows and never another tenant's
+[7/7] gate 20n: /applications lists and counts only the caller's rows
+  7 passed (1.2m)
+PHASE11_EXIT=0
+
+$ pnpm lint
+LINT_EXIT=0
+
+$ pnpm typecheck
+ Tasks:    10 successful, 10 total
+TYPECHECK_EXIT=0
+
+$ pnpm test
+ Tasks:    8 successful, 8 total
+TEST_EXIT=0
+```
+
+---
+
+## Gate 20o — remaining global tenant reads are scoped
+
+| Gate | Sub-task | Observable outcome | Expected proof | Status |
+| --- | --- | --- | --- | --- |
+| 20o | Remove other global tenant reads | The profile's Fact Index count counts only the caller's profile, not every tenant's facts | Code inspection + `pnpm typecheck` / e2e suite on the affected page | [MET] |
+
+`apps/web/src/app/profile/page.tsx` used `prisma.fact.count()` with no predicate and displayed that
+number as the table's fact count. It now counts `where: { profileId: profile.id }` for the profile loaded
+by `userId` (0 when no profile exists). A repository-wide search of `apps/web/src/app` for `groupBy`,
+`count` and `aggregate` found only this call and the applications aggregate fixed above; the remaining
+unscoped queries are shared `Job` reads on Jobs/Letters/Tailor, which are intentionally global postings.
+
+---
+
+## Gate 20p — phase verification and handoff
+
+| Gate | Sub-task | Observable outcome | Expected proof | Status |
+| --- | --- | --- | --- | --- |
+| 20p | Gates green, evidence recorded, commit created | `pnpm lint`, `pnpm typecheck`, `pnpm test` and the scoping e2e pass; this section is appended; one commit | Real output above and `git log -1` | [MET] |

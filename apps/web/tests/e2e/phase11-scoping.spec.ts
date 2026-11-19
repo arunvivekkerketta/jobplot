@@ -27,6 +27,9 @@ const fixturePath = path.resolve(__dirname, "../../../../fixtures/sample-resume.
 const SECOND_EMAIL = "second@jobpilot.local";
 const SECOND_PASSWORD = "jobpilot-second";
 
+/** Must match AUTOPILOT_CRON_SECRET in playwright.config.ts. */
+const E2E_CRON_SECRET = "e2e-cron-secret-not-for-production";
+
 test.setTimeout(180_000);
 
 async function signIn(page: Page, email: string, password: string): Promise<void> {
@@ -222,6 +225,79 @@ test("gate 20g: a signed-in account ticks its own schedule, never another tenant
   expect(ownerStatus.status()).toBe(200);
 });
 
+test("gate 20h: the cron secret sweeps both accounts, not one", async ({ browser, page }) => {
+  await signIn(page, "admin@jobpilot.local", "jobpilot-admin");
+  // Reading the status materialises this account's Settings row, so the sweep
+  // has a real row to count rather than a user without a schedule.
+  expect((await page.request.get("/api/autopilot")).status()).toBe(200);
+
+  const second = await browser.newContext();
+  try {
+    const secondPage = await second.newPage();
+    await signInAsSecondTenant(secondPage);
+    // The second tenant's row too: that is the account a scoped tick must never
+    // reach, and the one the sweep must still consider.
+    expect((await secondPage.request.get("/api/autopilot")).status()).toBe(200);
+  } finally {
+    await second.close();
+  }
+
+  // The endpoint is still reached by a signed-in account; the verified secret is
+  // what widens the scope from "user" to the whole schedule.
+  const tick = await page.request.post("/api/autopilot", {
+    data: { action: "tick" },
+    headers: { "x-cron-secret": E2E_CRON_SECRET },
+  });
+  expect(tick.status(), await tick.text()).toBe(200);
+
+  const report = (await tick.json()) as {
+    scope: string;
+    considered: number;
+    due: number;
+    users: Array<{ userId: string }>;
+  };
+
+  // Both seeded accounts are in the sweep; neither is AUTOPILOT with an unlocked
+  // portal, so the sweep considers them and runs nothing. Counting exactly two is
+  // what proves the sweep did not silently collapse back to the caller.
+  expect(report.scope).toBe("all");
+  expect(report.considered).toBe(2);
+  expect(report.due).toBe(0);
+  expect(report.users).toEqual([]);
+});
+
+test("gate 20j: /audit lists the caller's rows and never another tenant's", async ({ browser, page }) => {
+  await signIn(page, "admin@jobpilot.local", "jobpilot-admin");
+  await importProfile(page);
+  const applicationId = await queueApplication(page, `audit-${stamp}`);
+  const ownerMarker = applicationId.slice(0, 8);
+
+  const second = await browser.newContext();
+  try {
+    const secondPage = await second.newPage();
+    await signInAsSecondTenant(secondPage);
+
+    // Give the second tenant an audit row of its own, so a page that renders no
+    // rows at all cannot be mistaken for a correctly scoped one.
+    const saved = await secondPage.request.put("/api/settings", { data: { dailyCap: 7 } });
+    expect(saved.status(), await saved.text()).toBe(200);
+
+    await secondPage.goto("/audit");
+    const secondTable = secondPage.getByTestId("audit-table");
+    await expect(secondTable).toContainText("settings.update");
+    // The owner queued an application, which wrote `application.create` with the
+    // application id as its entity. That id must not appear anywhere on this page.
+    await expect(secondTable).not.toContainText(ownerMarker);
+  } finally {
+    await second.close();
+  }
+
+  // Positive control: the owner's own audit page still shows the row, so the
+  // absence above is about ownership, not a page that never had the data.
+  await page.goto("/audit");
+  await expect(page.getByTestId("audit-table")).toContainText(ownerMarker);
+});
+
 test("gate 20d/20e/20f: another account's document, resume version and run are 404 over HTTP", async ({
   browser,
   page,
@@ -299,4 +375,93 @@ test("gate 20d/20e/20f: another account's document, resume version and run are 4
   const ownRun = await page.request.get(`/api/autopilot/runs/${runId}`);
   expect(ownRun.status(), await ownRun.text()).toBe(200);
   expect(await ownRun.json()).toMatchObject({ id: runId });
+});
+
+/** Counts derived from the caller's own (scoped) API list. */
+async function ownStatusCounts(page: Page): Promise<Record<string, number>> {
+  const response = await page.request.get("/api/applications");
+  expect(response.status(), await response.text()).toBe(200);
+  const body = (await response.json()) as { applications: Array<{ status: string }> };
+  const counts: Record<string, number> = {};
+  for (const application of body.applications) {
+    counts[application.status] = (counts[application.status] ?? 0) + 1;
+  }
+  return counts;
+}
+
+/** The five status counters the page actually renders. */
+async function displayedCounts(page: Page): Promise<Record<string, number>> {
+  const read = async (testId: string): Promise<number> => {
+    const text = (await page.getByTestId(testId).textContent())?.trim() ?? "";
+    const value = Number(text);
+    expect(Number.isInteger(value), `count ${testId} was "${text}"`).toBe(true);
+    return value;
+  };
+  return {
+    QUEUED: await read("count-queued"),
+    RUNNING: await read("count-running"),
+    PAUSED_NEEDS_HUMAN: await read("count-paused"),
+    SUBMITTED: await read("count-submitted"),
+    ERROR: await read("count-error"),
+  };
+}
+
+/**
+ * Gate 20n — the Applications page, not just its API.
+ *
+ * Phase 20 scoped `/api/applications`; the server component kept rendering every
+ * tenant's rows and aggregating every tenant's statuses. This signs in as both
+ * accounts: the second tenant must never see the owner's application, and each
+ * displayed counter must equal that tenant's own API-derived counts. Because the
+ * owner has at least one QUEUED row, a global groupBy would make the second
+ * tenant's counters too high, so the equality is a real check rather than zero
+ * matching zero.
+ */
+test("gate 20n: /applications lists and counts only the caller's rows", async ({ browser, page }) => {
+  await signIn(page, "admin@jobpilot.local", "jobpilot-admin");
+  await importProfile(page);
+  const adminMarker = `page-admin-${stamp}`;
+  await queueApplication(page, adminMarker);
+
+  await page.goto("/applications");
+  await expect(page.getByTestId("applications-page")).toContainText(adminMarker);
+  const adminOwn = await ownStatusCounts(page);
+  expect(adminOwn.QUEUED ?? 0).toBeGreaterThan(0);
+
+  const second = await browser.newContext();
+  try {
+    const secondPage = await second.newPage();
+    await signInAsSecondTenant(secondPage);
+    await secondPage.goto("/applications");
+
+    // All five counters match the second tenant's own rows, never the union with
+    // the owner's (who has at least one QUEUED application).
+    const before = await ownStatusCounts(secondPage);
+    const beforeDisplayed = await displayedCounts(secondPage);
+    for (const [status, count] of Object.entries(beforeDisplayed)) {
+      expect(count, `second tenant ${status}`).toBe(before[status] ?? 0);
+    }
+    await expect(secondPage.getByTestId("applications-page")).not.toContainText(adminMarker);
+
+    // A row of its own must render and move only its own counter.
+    await importProfile(secondPage);
+    const secondMarker = `page-second-${stamp}`;
+    await queueApplication(secondPage, secondMarker);
+    await secondPage.reload();
+    await expect(secondPage.getByTestId("applications-page")).toContainText(secondMarker);
+    const afterDisplayed = await displayedCounts(secondPage);
+    expect(afterDisplayed.QUEUED).toBe((beforeDisplayed.QUEUED ?? 0) + 1);
+
+    // The owner's page stays owner-only and its counter equals its own rows, not
+    // the owner plus the second tenant that just queued one.
+    await page.reload();
+    await expect(page.getByTestId("applications-page")).not.toContainText(secondMarker);
+    const adminDisplayed = await displayedCounts(page);
+    const adminNow = await ownStatusCounts(page);
+    for (const [status, count] of Object.entries(adminDisplayed)) {
+      expect(count, `owner ${status}`).toBe(adminNow[status] ?? 0);
+    }
+  } finally {
+    await second.close();
+  }
 });

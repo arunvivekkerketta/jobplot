@@ -10,7 +10,11 @@ export const dynamic = "force-dynamic";
 export default async function ProfilePage() {
   const { userId } = await requireUser();
   const profile = await prisma.profile.findUnique({ where: { userId } });
-  const factCount = await prisma.fact.count();
+  // One profile per account, so this count is the caller's own Fact Index; a
+  // global `fact.count()` leaked every tenant's total on the profile page.
+  const factCount = profile
+    ? await prisma.fact.count({ where: { profileId: profile.id } })
+    : 0;
 
   if (!profile) {
     return (
