@@ -214,14 +214,22 @@ model Settings {
   quietHours     Json    @default("{}")
 }
 
+/// One audited event (I8). `actorUserId` is the account the row is about, when
+/// there is one: it is a column, not a convention, so a per-account query never
+/// has to assume `entityId` happens to hold a user id. It deliberately has no
+/// foreign key: the audit trail must outlive the account it describes, and a
+/// cascade would erase it.
 model AuditLog {
-  id         String   @id @default(cuid())
-  at         DateTime @default(now())
-  actor      String
-  action     String
-  entityType String
-  entityId   String?
-  payload    Json
+  id          String   @id @default(cuid())
+  at          DateTime @default(now())
+  actor       String
+  actorUserId String?
+  action      String
+  entityType  String
+  entityId    String?
+  payload     Json
+
+  @@index([actorUserId, action, at])
 }
 
 /// 4.6: one row per requested Auto-Pilot run. The click queues the work and

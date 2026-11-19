@@ -61,6 +61,7 @@ export async function PUT(req: Request) {
     action: "settings.update",
     entityType: "Settings",
     entityId: userId,
+    actorUserId: userId,
     payload: { before, after },
   });
 

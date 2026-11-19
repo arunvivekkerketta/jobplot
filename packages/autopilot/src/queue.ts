@@ -145,6 +145,7 @@ export async function processAutopilotRun(
       action: "autopilot.run.worker",
       entityType: "AutopilotRun",
       entityId: payload.runId,
+      actorUserId: payload.userId,
       payload: {
         submitted: typeof result.submitted === "number" ? result.submitted : null,
         queued: typeof result.queued === "number" ? result.queued : null,
@@ -160,6 +161,7 @@ export async function processAutopilotRun(
       action: "autopilot.run.failed",
       entityType: "AutopilotRun",
       entityId: payload.runId,
+      actorUserId: payload.userId,
       payload: { message },
     });
     return "FAILED";

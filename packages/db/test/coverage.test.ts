@@ -72,6 +72,7 @@ describe("the coverage report's two audited inputs are owner-scoped", () => {
         action: "autopilot.notify",
         entityType: "Settings",
         entityId,
+        actorUserId: entityId,
         payload: { delivered: false, reason: "NOT_CONFIGURED", code },
       });
     }

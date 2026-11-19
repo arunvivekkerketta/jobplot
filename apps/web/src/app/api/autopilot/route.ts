@@ -85,6 +85,7 @@ export async function POST(req: Request) {
       action: "autopilot.stop",
       entityType: "Settings",
       entityId: userId,
+      actorUserId: userId,
       payload: { killSwitch: true },
     });
     return NextResponse.json({ stopReason: "KILL_SWITCH" });
@@ -141,6 +142,7 @@ export async function POST(req: Request) {
       action: "autopilot.run.enqueue.failed",
       entityType: "AutopilotRun",
       entityId: run.id,
+      actorUserId: userId,
       payload: { message },
     });
     return NextResponse.json(

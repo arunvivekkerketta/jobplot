@@ -113,6 +113,7 @@ export async function POST(req: Request) {
         action: "resume.tailor.rejected",
         entityType: "Job",
         entityId: job.id,
+        actorUserId: userId,
         payload: {
           message: error instanceof Error ? error.message : "unknown error",
           fallback: true,

@@ -31,6 +31,7 @@ async function writeRun(
     action: "autopilot.run",
     entityType: "Settings",
     entityId: userId,
+    actorUserId: userId,
     payload,
   });
 }
@@ -93,6 +94,7 @@ describe("the Auto-Pilot run history comes from the audited run rows", () => {
       action: "autopilot.run",
       entityType: "Settings",
       entityId: owner,
+      actorUserId: owner,
       payload: { queued: "three", portals: "manual" },
     });
 
@@ -101,6 +103,37 @@ describe("the Auto-Pilot run history comes from the audited run rows", () => {
     expect(history).toEqual([
       { at: expect.any(Date), queued: 0, submitted: 0, paused: 0, stopReason: null, portals: [] },
     ]);
+  });
+
+  it("keys off actorUserId, not the entityId convention", async () => {
+    const owner = await makeUser("owner");
+    const other = await makeUser("other");
+
+    // The entity id says "other" while the owner column says "owner": the row
+    // belongs to the owner, and the query has to believe the column.
+    await writeAudit({
+      actor: "SYSTEM",
+      action: "autopilot.run",
+      entityType: "Settings",
+      entityId: other,
+      actorUserId: owner,
+      payload: { queued: 7, submitted: 7, paused: 0, stopReason: null },
+    });
+    // The reverse: the entity id is the owner's, but the row is about another
+    // account, so it must never appear in the owner's history.
+    await writeAudit({
+      actor: "SYSTEM",
+      action: "autopilot.run",
+      entityType: "Settings",
+      entityId: owner,
+      actorUserId: other,
+      payload: { queued: 9, submitted: 9, paused: 0, stopReason: "DAILY_CAP" },
+    });
+
+    const history = await listAutopilotRunHistory({ userId: owner });
+
+    expect(history).toHaveLength(1);
+    expect(history[0]?.queued).toBe(7);
   });
 
   it("honours the take limit", async () => {

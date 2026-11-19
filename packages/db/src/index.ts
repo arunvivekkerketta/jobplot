@@ -32,6 +32,12 @@ export interface AuditInput {
   action: string;
   entityType: string;
   entityId?: string;
+  /**
+   * The account the row is about. A per-account query filters this column
+   * instead of inferring an owner from `entityId`, whose meaning depends on
+   * `entityType` (gate 32.3).
+   */
+  actorUserId?: string;
   payload: Record<string, unknown>;
 }
 
@@ -43,6 +49,7 @@ export async function writeAudit(entry: AuditInput): Promise<void> {
       action: entry.action,
       entityType: entry.entityType,
       entityId: entry.entityId,
+      actorUserId: entry.actorUserId,
       payload: redactDeep(entry.payload) as object,
     },
   });
@@ -87,6 +94,7 @@ export async function saveRenderedDocument(
         action: "document.render",
         entityType: "Document",
         entityId: saved.id,
+        actorUserId: input.userId,
         payload: redactDeep(input.auditPayload) as Prisma.InputJsonValue,
       },
     });
@@ -133,6 +141,7 @@ export async function saveProfileWithFacts(
         action: "profile.save",
         entityType: "Profile",
         entityId: saved.id,
+        actorUserId: userId,
         payload: redactDeep({
           version,
           factCount: factRows.length,
@@ -306,6 +315,7 @@ export async function createApplication(input: {
         action: "application.create",
         entityType: "Application",
         entityId: created.id,
+        actorUserId: input.userId,
         payload: redactDeep({
           userId: input.userId,
           jobId: input.jobId,
@@ -497,6 +507,7 @@ export async function recordApplicationResult(
             action: `browser.${action.kind.toLowerCase()}`,
             entityType: "Application",
             entityId: input.applicationId,
+            actorUserId: input.userId,
             payload: redactDeep({
               detail: action.detail,
               field: action.field ?? null,
@@ -511,6 +522,7 @@ export async function recordApplicationResult(
           action: "application.result",
           entityType: "Application",
           entityId: input.applicationId,
+          actorUserId: input.userId,
           payload: redactDeep({
             status: input.status,
             reason: input.reason ?? null,
@@ -680,6 +692,7 @@ export async function saveGapReport(input: GapReportInput): Promise<{ id: string
         action: "match.gap",
         entityType: "GapReport",
         entityId: report.id,
+        actorUserId: input.userId,
         payload: redactDeep({
           jobs: input.inputJobIds.length,
           gaps: input.gaps.length,
@@ -733,7 +746,8 @@ export async function saveResumeVersion(
         validationReport: input.validationReport as Prisma.InputJsonValue,
         keywordReport: input.keywordReport as Prisma.InputJsonValue,
       },
-      select: { id: true, approvedAt: true },
+      // The version does not repeat its owner; the profile it belongs to does.
+      select: { id: true, approvedAt: true, profile: { select: { userId: true } } },
     });
 
     const keywordReport = input.keywordReport as { finalCoverage?: number } | null;
@@ -743,6 +757,7 @@ export async function saveResumeVersion(
         action: "resume.tailor",
         entityType: "ResumeVersion",
         entityId: version.id,
+        actorUserId: version.profile.userId,
         payload: redactDeep({
           jobId: input.jobId ?? null,
           finalCoverage: keywordReport?.finalCoverage ?? null,
@@ -750,7 +765,7 @@ export async function saveResumeVersion(
       },
     });
 
-    return version;
+    return { id: version.id, approvedAt: version.approvedAt };
   }, TX_OPTIONS);
 }
 
@@ -776,7 +791,7 @@ export async function approveResumeVersion(
     const version = await tx.resumeVersion.update({
       where: { id },
       data: { approvedAt: new Date() },
-      select: { id: true, approvedAt: true },
+      select: { id: true, approvedAt: true, profile: { select: { userId: true } } },
     });
     await tx.auditLog.create({
       data: {
@@ -784,6 +799,7 @@ export async function approveResumeVersion(
         action: "resume.approve",
         entityType: "ResumeVersion",
         entityId: version.id,
+        actorUserId: version.profile.userId,
         payload: { approvedAt: version.approvedAt?.toISOString() ?? null },
       },
     });
@@ -854,6 +870,7 @@ export async function upsertAnswer(
         action: "answer.save",
         entityType: "AnswerBankEntry",
         entityId: entry.id,
+        actorUserId: input.userId,
         // The answer text itself is never logged (I5/I7).
         payload: { key: entry.key, sensitive: input.sensitive },
       },
@@ -916,8 +933,7 @@ export async function listNotifyStops(input: {
   const rows = await prisma.auditLog.findMany({
     where: {
       action: "autopilot.notify",
-      entityType: "Settings",
-      entityId: input.userId,
+      actorUserId: input.userId,
       at: { gte: input.since },
     },
     orderBy: { at: "desc" },
@@ -979,6 +995,7 @@ export async function deleteAnswer(input: { userId: string; id: string }): Promi
         action: "answer.delete",
         entityType: "AnswerBankEntry",
         entityId: existing.id,
+        actorUserId: input.userId,
         payload: {},
       },
     });
@@ -1109,6 +1126,7 @@ export async function setPortalPolicy(input: {
         action: input.mode === "AUTOPILOT" ? "portal.unlock" : "portal.lock",
         entityType: "Settings",
         entityId: input.userId,
+        actorUserId: input.userId,
         payload: { portal: input.portal, mode: input.mode },
       },
     });
@@ -1169,7 +1187,7 @@ export async function listAutopilotRunHistory(input: {
   take?: number;
 }): Promise<AutopilotRunHistoryRow[]> {
   const rows = await prisma.auditLog.findMany({
-    where: { action: "autopilot.run", entityId: input.userId },
+    where: { action: "autopilot.run", actorUserId: input.userId },
     orderBy: { at: "desc" },
     take: input.take ?? 20,
     select: { at: true, payload: true },

@@ -33,6 +33,7 @@ export async function POST(req: Request) {
         actor: "USER",
         action: "profile.import.rejected",
         entityType: "Profile",
+        actorUserId: userId,
         payload: { issueCount: err.issues.length },
       });
       return NextResponse.json(

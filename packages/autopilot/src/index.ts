@@ -351,6 +351,7 @@ export async function runAutopilotNow(
       action: "autopilot.skip",
       entityType: "Settings",
       entityId: userId,
+        actorUserId: userId,
       payload: { queued: 0, skipped: selection.skipped.length, reasons: selection.skipped.map((s) => s.reason) },
     });
     return {
@@ -388,6 +389,7 @@ export async function runAutopilotNow(
       action: "autopilot.skip",
       entityType: "Settings",
       entityId: userId,
+        actorUserId: userId,
       payload: { queued: 0, skipped: selection.skipped.length, reason: "ALREADY_RUNNING" },
     });
     return {
@@ -413,6 +415,7 @@ export async function runAutopilotNow(
       action: "autopilot.unavailable",
       entityType: "Settings",
       entityId: userId,
+        actorUserId: userId,
       payload: { message: error instanceof Error ? error.message : "browser unavailable" },
     });
     return new BrowserUnavailableError(message);
@@ -554,6 +557,7 @@ export async function runAutopilotNow(
                 action: "autopilot.notify",
                 entityType: "Settings",
                 entityId: userId,
+        actorUserId: userId,
                 payload,
               }),
           }),
@@ -568,6 +572,7 @@ export async function runAutopilotNow(
         action: "autopilot.run",
         entityType: "Settings",
         entityId: userId,
+        actorUserId: userId,
         payload: {
           queued: eligible.length,
           submitted,
@@ -955,7 +960,7 @@ export async function runScheduledTick(
           actor: "SYSTEM",
           action: "autopilot.tick",
           entityType: "Settings",
-          ...(options.userId ? { entityId: options.userId } : {}),
+          ...(options.userId ? { entityId: options.userId, actorUserId: options.userId } : {}),
           payload,
         }),
     },

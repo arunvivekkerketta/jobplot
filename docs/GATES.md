@@ -3123,3 +3123,102 @@ $ pnpm lint → 0    pnpm typecheck → 0
   what makes an unscoped sweep report `considered: 2` instead of accidentally also seeing one row.
 - `apps/web/src/lib/cron-secret.ts` compares SHA-256 digests with `timingSafeEqual`, so the comparison is
   constant time and does not leak the secret's length.
+
+## Phase 33 — the account is a column on AuditLog, not a convention
+
+Two per-account audit queries read `entityId` and trusted that whoever wrote the row had put a user id
+there: `listAutopilotRunHistory` (`entityId` for `Settings` rows) and `listNotifyStops` (same). That worked
+only because every writer followed the convention, and nothing in the schema said so. `AuditLog` now has
+`actorUserId`, backfilled once from each entity's own owner, and both queries filter it.
+
+`writeAudit` accepts `actorUserId`, and every audited write that has an account in scope sets it — the db
+helpers, the Auto-Pilot run/tick/notify paths, the queue handler, the matcher, and the settings, documents,
+resume-version, profile-import, job-fetch, letters and autopilot routes. Rows that describe a global object
+(`Job`, `LLM`) or a batch across accounts (a stale-claim sweep) are left `NULL` rather than attributed to
+whoever happened to trigger them; the column is nullable on purpose and has no foreign key, because the
+audit trail must be able to outlive the account it describes.
+
+| Gate | Sub-task | Observable outcome | Expected proof | State |
+| --- | --- | --- | --- | --- |
+| 32.1 | `AuditLog.actorUserId` column | Nullable `TEXT` column plus `(actorUserId, action, at)` index | `prisma generate` + `EXPLAIN` picks `AuditLog_actorUserId_action_at_idx` | [MET] |
+| 32.2 | Backfill from the existing conventions | Eight `UPDATE`s keyed on `entityType` → owning table; rerunnable (`IS NULL` guard) | applied on the dev DB: 3,247 rows, 1,542 attributed, and 0 convention-readable rows left `NULL` | [MET] |
+| 32.3 | Writers record the owner | `writeAudit({actorUserId})` persists it; owner-known call sites set it | db test round-trips the column; `grep` clean | [MET] |
+| 32.4 | Run history reads the column | `listAutopilotRunHistory` filters `actorUserId` | entityId=other/actorUserId=owner included; entityId=owner/actorUserId=other excluded | [MET] |
+| 32.5 | Notify stops read the column | `listNotifyStops` filters `actorUserId` | same pair of rows, only the column's owner's code returned | [MET] |
+| 32.6 | Verification and handoff | lint, typecheck, `pnpm test`, phase7 e2e pass; ledger appended; committed | output below | [MET] |
+
+### Evidence
+
+```
+$ DATABASE_URL=…/jobpilot pnpm exec prisma migrate deploy
+The following migration(s) have been applied:
+migrations/
+  └─ 20261119120000_audit_actor_user/
+    └─ migration.sql
+All migrations have been successfully applied.
+
+$ psql: count(*) filter (where "actorUserId" is not null) … from "AuditLog"
+ filled | unattributed
+--------+--------------
+   1542 |         1705
+
+$ psql: convention rows that resolve to a live owner but stayed NULL
+      kind       | count
+-----------------+-------
+ Settings        |     0
+ Application     |     0
+ Profile         |     0
+ AnswerBankEntry |     0
+ GapReport       |     0
+
+$ psql: why the rest are NULL — their entity row no longer exists
+    kind     | count
+-------------+-------
+ Settings    |    46
+ Application |   285
+ (plus Job rows, which are global: 1201)
+
+$ psql: EXPLAIN the run-history query
+ Limit
+   ->  Index Scan Backward using "AuditLog_actorUserId_action_at_idx" on "AuditLog"
+         Index Cond: (("actorUserId" = 'nobody'::text) AND (action = 'autopilot.run'::text))
+
+$ pnpm --filter @jobpilot/db exec vitest run test/auditActor.test.ts
+ ✓ writeAudit stores the account, not just an entity id > round-trips actorUserId and leaves it null when there is no owner
+ ✓ the per-account audit queries read actorUserId > run history follows the column, whichever id the entity holds
+ ✓ the per-account audit queries read actorUserId > stop notifications follow the column, whichever id the entity holds
+ ✓ the shipped backfill attributes existing rows to their owner > fills Settings, Application, Profile and AnswerBankEntry rows, and leaves global rows alone
+      Tests  4 passed (4)
+
+$ mutation control — run history back to `entityId`
+ × the per-account audit queries read actorUserId > run history follows the column…
+      Tests  1 failed | 3 passed (4)
+
+$ mutation control — notify stops back to `entityId`
+ × the per-account audit queries read actorUserId > stop notifications follow the column…
+      Tests  1 failed | 3 passed (4)
+
+$ mutation control — AnswerBankEntry backfill statement deleted from the migration
+ × the shipped backfill attributes existing rows to their owner…
+      Tests  1 failed | 3 passed (4)
+
+$ pnpm test → db 40 passed (40), autopilot 21 passed | 1 skipped (22), 8/8 tasks successful
+$ pnpm lint → 0    pnpm typecheck → 0
+$ pnpm --filter @jobpilot/web exec playwright test tests/e2e/phase7.spec.ts --reporter=line
+  4 passed (1.2m)
+```
+
+### Deviations and limits
+
+- 1,705 rows stay `NULL` on the dev database, and that is the honest outcome: 1,201 are `Job` rows for a
+  global table, and the rest point at applications, settings or profiles that later test cleanup deleted,
+  so their owner no longer exists to be read. The migration does not guess one; the queries simply never
+  match those rows for any account.
+- The backfill test executes the ship-audited SQL slice between the `-- backfill:start` / `-- backfill:end`
+  markers rather than re-implementing it, so deleting a statement from the migration fails the suite
+  (mutation 3 above). The `ALTER TABLE` and index are not re-run by the test: they are proven by the real
+  `migrate deploy` on two databases and by `EXPLAIN`.
+- No foreign key from `actorUserId` to `User`: the audit trail must outlive accounts, and `ON DELETE
+  CASCADE` would silently delete evidence.
+- `apps/web/src/app/audit/page.tsx` still lists rows by actor/action only; it was not changed, because the
+  request was about per-account queries and the history list.

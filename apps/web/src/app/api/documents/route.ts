@@ -63,6 +63,7 @@ export async function POST(req: Request) {
         actor: "USER",
         action: "document.render.rejected",
         entityType: "Document",
+        actorUserId: userId,
         payload: { format, reason: error.message },
       });
       return NextResponse.json(

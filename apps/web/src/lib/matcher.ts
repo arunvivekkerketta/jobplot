@@ -109,6 +109,7 @@ export async function recomputeMatches(
           action: "match.explain.failed",
           entityType: "Job",
           entityId: job.id,
+          actorUserId: profile.userId,
           payload: {
             message: error instanceof Error ? error.message : "unknown error",
             fallback: true,
@@ -121,6 +122,7 @@ export async function recomputeMatches(
         action: "match.explain.skipped",
         entityType: "Job",
         entityId: job.id,
+        actorUserId: profile.userId,
         payload: { reason: "ANTHROPIC_API_KEY is not set; used the deterministic explanation" },
       });
     }
@@ -155,6 +157,7 @@ export async function recomputeMatches(
     action: "match.recompute",
     entityType: "Profile",
     entityId: profile.id,
+    actorUserId: profile.userId,
     payload: {
       scored: rows.length,
       threshold: options.threshold,

@@ -23,6 +23,7 @@ const boardInput = z.object({
 export async function POST(req: Request) {
   const guarded = await requireUserRequest(req);
   if (guarded instanceof Response) return guarded;
+  const { userId } = guarded;
 
   let body: unknown;
   try {
@@ -48,6 +49,7 @@ export async function POST(req: Request) {
       actor: "USER",
       action: "job.fetch",
       entityType: "Job",
+      actorUserId: userId,
       payload: {
         provider,
         token,
@@ -76,6 +78,7 @@ export async function POST(req: Request) {
         actor: "USER",
         action: "job.fetch.failed",
         entityType: "Job",
+        actorUserId: userId,
         payload: {
           provider,
           token,
@@ -95,6 +98,7 @@ export async function POST(req: Request) {
         actor: "USER",
         action: "job.fetch.failed",
         entityType: "Job",
+        actorUserId: userId,
         payload: {
           provider,
           token,

@@ -92,6 +92,7 @@ export async function POST(req: Request) {
       action: "letter.draft",
       entityType: "Job",
       entityId: job.id,
+      actorUserId: userId,
       payload: {
         kind: draft.kind,
         source,
@@ -122,6 +123,7 @@ export async function POST(req: Request) {
         action: "letter.draft.rejected",
         entityType: "Job",
         entityId: job.id,
+        actorUserId: userId,
         payload: { kind: parsed.data.kind, issues: error.check.issues.length },
       });
       return NextResponse.json(
@@ -137,6 +139,7 @@ export async function POST(req: Request) {
       action: "letter.draft.failed",
       entityType: "Job",
       entityId: job.id,
+      actorUserId: userId,
       payload: { message: error instanceof Error ? error.message : "unknown error" },
     });
     return NextResponse.json({ error: "Drafting failed" }, { status: 500 });
