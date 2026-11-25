@@ -180,21 +180,41 @@ describe("password change requires re-authentication", () => {
     const userId = await makeUser();
     const email = await emailOf(userId);
 
+    // One failure from each of five sessions on five addresses: no single session
+    // or address throttle explains this, so the account lock is what stops it
+    // (gate 39 moved the narrow throttles in front of it).
     for (let attempt = 0; attempt < LOGIN_FAILURE_LIMIT; attempt += 1) {
-      expect(await reauthenticate({ userId, password: "wrong" })).toEqual({
-        status: "WRONG_PASSWORD",
-      });
+      expect(
+        await reauthenticate({
+          userId,
+          password: "wrong",
+          sessionKey: `spread-${attempt}`,
+          ip: `198.51.100.${attempt + 1}`,
+        }),
+      ).toEqual({ status: "WRONG_PASSWORD" });
     }
     // A valid password is refused once the account is locked.
-    expect(await reauthenticate({ userId, password: OLD_PASSWORD })).toEqual({
-      status: "LOCKED",
-    });
+    expect(
+      await reauthenticate({
+        userId,
+        password: OLD_PASSWORD,
+        sessionKey: "spread-ok",
+        ip: "198.51.100.99",
+      }),
+    ).toEqual({ status: "LOCKED" });
 
     await prisma.loginAttempt.updateMany({
       where: { email, ok: false },
       data: { at: new Date(Date.now() - (LOGIN_FAILURE_WINDOW_MINUTES + 1) * 60_000) },
     });
-    expect(await reauthenticate({ userId, password: OLD_PASSWORD })).toEqual({ status: "OK" });
+    expect(
+      await reauthenticate({
+        userId,
+        password: OLD_PASSWORD,
+        sessionKey: "spread-ok",
+        ip: "198.51.100.99",
+      }),
+    ).toEqual({ status: "OK" });
   });
 
   it("rehashes with argon2, revokes sessions and writes one audit row", async () => {

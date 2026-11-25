@@ -22,6 +22,7 @@ model User {
   autopilotRuns AutopilotRun[]
   applications  Application[]
   resetTokens   PasswordResetToken[]
+  stepUpAttempts StepUpAttempt[]
 }
 
 /// A single-use password reset link. Only the SHA-256 hash of the token is
@@ -173,6 +174,23 @@ model LoginAttempt {
   ok    Boolean  @default(false)
 
   @@index([email, at])
+}
+
+/// One step-up re-authentication attempt, counted per session and per address so
+/// a stolen session is throttled without spending the account's failure budget
+/// (gate 39). The session is stored as a SHA-256 of its cookie, never the cookie.
+model StepUpAttempt {
+  id         String   @id @default(cuid())
+  userId     String
+  user       User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  sessionKey String
+  ip         String
+  at         DateTime @default(now())
+  ok         Boolean  @default(false)
+
+  @@index([sessionKey, at])
+  @@index([ip, at])
+  @@index([userId, at])
 }
 
 model AnswerBankEntry {

@@ -1,14 +1,21 @@
 import { NextResponse } from "next/server";
 import { LOGIN_FAILURE_WINDOW_MINUTES } from "@jobpilot/core";
 import { reauthenticate } from "@jobpilot/db";
+import { clientIp } from "@/lib/client-ip";
+import { sessionKeyFor } from "@/lib/session-key";
 
 /**
  * The one gate for sensitive changes made from an existing session. Returns a
  * response when the action must be refused, or null when the password verified.
- * The same per-address lockout used for sign-in and password change applies, so
- * a stolen cookie cannot brute-force the password through these endpoints.
+ *
+ * A stolen cookie used to be able to send five wrong passwords here and lock the
+ * owner out for fifteen minutes. The attempt is now throttled on this session and
+ * on the caller's address first, and only a failure that was actually checked
+ * counts toward the account lock (gate 39); the account lock stays as the last
+ * resort for an attempt no single session or address explains.
  */
 export async function requireStepUp(
+  req: Request,
   userId: string,
   password: string | undefined,
 ): Promise<Response | null> {
@@ -22,8 +29,31 @@ export async function requireStepUp(
     );
   }
 
-  const result = await reauthenticate({ userId, password });
+  const result = await reauthenticate({
+    userId,
+    password,
+    sessionKey: sessionKeyFor(req),
+    ip: clientIp(req),
+  });
   if (result.status === "OK") return null;
+
+  if (result.status === "THROTTLED") {
+    return NextResponse.json(
+      {
+        error:
+          result.scope === "SESSION"
+            ? "Too many failed attempts in this session. Sign in again or try later."
+            : "Too many failed attempts from this address. Try again later.",
+      },
+      {
+        status: 429,
+        headers: {
+          "Cache-Control": "no-store",
+          "Retry-After": String(result.retryAfterSeconds),
+        },
+      },
+    );
+  }
 
   if (result.status === "LOCKED") {
     return NextResponse.json(

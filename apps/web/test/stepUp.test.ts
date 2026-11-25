@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const state = vi.hoisted(() => ({
@@ -88,6 +89,63 @@ describe("settings step-up", () => {
     expect(state.settingsUpdate).toHaveBeenCalledWith({
       where: { userId: "user_1" },
       data: { allowSubmit: true },
+    });
+  });
+
+  it("answers 429 for a throttled session or address, and writes nothing", async () => {
+    state.reauthenticate.mockResolvedValueOnce({
+      status: "THROTTLED",
+      scope: "SESSION",
+      retryAfterSeconds: 900,
+    });
+    const sessionThrottled = await updateSettings(
+      request("/api/settings", { allowSubmit: true, currentPassword: "nope" }),
+    );
+    expect(sessionThrottled.status).toBe(429);
+    expect(sessionThrottled.headers.get("retry-after")).toBe("900");
+    expect(sessionThrottled.headers.get("cache-control")).toBe("no-store");
+    expect(state.settingsUpdate).not.toHaveBeenCalled();
+
+    state.reauthenticate.mockResolvedValueOnce({
+      status: "THROTTLED",
+      scope: "IP",
+      retryAfterSeconds: 900,
+    });
+    const ipThrottled = await autopilotAction(
+      request("/api/autopilot", {
+        action: "unlock",
+        portal: "manual",
+        currentPassword: "nope",
+      }),
+    );
+    expect(ipThrottled.status).toBe(429);
+    expect(ipThrottled.headers.get("retry-after")).toBe("900");
+    expect(state.updatePortal).not.toHaveBeenCalled();
+  });
+
+  it("passes a hashed session key and the client address into the check", async () => {
+    state.reauthenticate.mockResolvedValue({ status: "OK" });
+    const response = await updateSettings(
+      new Request("http://localhost:3000/api/settings", {
+        method: "POST",
+        headers: {
+          host: "localhost:3000",
+          origin: "http://localhost:3000",
+          "content-type": "application/json",
+          // The left-most hop is the client; the right one was added by a proxy.
+          "x-forwarded-for": "203.0.113.5, 10.0.0.1",
+          cookie: "authjs.session-token=session-cookie-value",
+        },
+        body: JSON.stringify({ allowSubmit: true, currentPassword: "correct" }),
+      }),
+    );
+    expect(response.status).toBe(200);
+    expect(state.reauthenticate).toHaveBeenCalledWith({
+      userId: "user_1",
+      password: "correct",
+      // Only the hash is handed to the data layer, never the cookie.
+      sessionKey: createHash("sha256").update("session-cookie-value", "utf8").digest("hex"),
+      ip: "203.0.113.5",
     });
   });
 

@@ -4234,3 +4234,114 @@ The db suite went from 64 to 71 tests; the seven added cases are the ones above.
 The skipped autopilot file is the pre-existing gate 2.4 integration test, which
 needs `jobpilot_e2e`. The UI was not exercised for this gate: only data-layer
 writes and their callers changed.
+
+## Gate 39: per-session and per-address step-up throttling
+
+### GATES LEDGER
+
+| Gate # | Sub-Task Name | Observable Outcome | Expected Proof | Status |
+|---|---|---|---|---|
+| 39.1 | Throttle policy in core | Session and address limits exist below the account cap, as one testable rule | `STEP_UP_SESSION_FAILURE_LIMIT`, `STEP_UP_IP_FAILURE_LIMIT`, `stepUpThrottleScope` in `packages/core/src/auth-policy.ts` | [MET] |
+| 39.2 | Attempts are attributable | A step-up attempt can be counted per session and per address | `StepUpAttempt` model + migration; `reauthenticate` takes `sessionKey` and `ip` | [MET] |
+| 39.3 | Session throttle | Three wrong step-up passwords from one session make the fourth attempt `THROTTLED` before any password is checked, and the owner's other session still works | db test: 4th attempt (even with the right password) → `THROTTLED {scope:"SESSION"}`; account not `LOCKED`; fresh session → `OK` | [MET] |
+| 39.4 | Address throttle | Too many failures from one address, across sessions, are refused | db test: after `STEP_UP_IP_FAILURE_LIMIT` failures from many sessions on one IP → `THROTTLED {scope:"IP"}` | [MET] |
+| 39.5 | Account lock stays last resort | Failures spread over sessions **and** addresses still lock the account | db test: one failure each from 5 sessions on 5 IPs → `WRONG_PASSWORD` ×5 then `LOCKED` | [MET] |
+| 39.6 | Throttled attempts cost nothing | A refused attempt neither verifies nor records, so it cannot advance the account cap | db test: no `StepUpAttempt`/`LoginAttempt` row for the throttled call; audit row `auth.reauthenticate.throttled` | [MET] |
+| 39.7 | HTTP shape | The route answers 429 with `Retry-After` and `Cache-Control: no-store`, distinct from the 403 wrong-password answer | web test: `requireStepUp` mapped through `/api/settings` and `/api/autopilot` | [MET] |
+| 39.8 | Session and address come from the request | The endpoint derives a hashed session key from the session cookie and the address from the proxy headers | `apps/web/src/lib/session-key.ts`, `client-ip.ts`; callers pass `req` | [MET] |
+| 39.9 | Existing gates green | lint, typecheck, full suite, gate 36 concurrency proof unchanged | real output below | [MET] |
+
+### The attack, and what changed
+
+Five wrong step-up passwords used to consume the whole account failure budget: the
+thief who stole a cookie got the owner locked out for fifteen minutes, and the
+owner had no way to see it coming. The password was never guessed; the lock was
+the damage.
+
+`reauthenticate` now counts attempts on two dimensions narrower than the account:
+
+```
+session: sha256(session cookie)  → 3 failures in 15 min  → THROTTLED { scope: "SESSION" }
+address: x-forwarded-for hop     → 10 failures in 15 min → THROTTLED { scope: "IP" }
+account: email                   → 5 failures in 15 min  → LOCKED   (unchanged, last resort)
+```
+
+Both throttles are checked **before** `verifyPassword`, and a refused attempt
+writes no `StepUpAttempt` and no `LoginAttempt`, so it cannot advance the account
+count. One stolen session therefore contributes at most three failures — under the
+five attempt cap — and the owner's other session is a different `sessionKey` and
+keeps working. The account lock still fires when failures arrive from sessions and
+addresses that no single throttle explains, which is what the "last resort" case
+tests.
+
+Order and locking: the transaction takes `pg_advisory_xact_lock(hashtext(...))` for
+the session, then for the address, then `SELECT … FOR UPDATE` on the user row, and
+always in that order, so the twelve parallel attempts in the test cannot exceed
+three checked failures and two step-ups cannot deadlock. The address allowance is
+larger than the account cap on purpose: one NAT can carry several accounts, so that
+limit protects the address, not the account.
+
+The session key is the SHA-256 of the Auth.js session cookie (`authjs.session-token`,
+`__Secure-` variant first). The cookie itself never leaves the request, and a leaked
+`StepUpAttempt` row cannot be replayed as a session (I7). Requests without a cookie,
+which cannot pass `requireUserRequest` anyway, share an `"unattributed"` bucket.
+
+Deliberate boundary: `changePassword` still runs through `checkPassword` with the
+account lock alone, so the gate 20l/36 proofs (five checked failures, twelve-way
+parallelism, the lockout) stay exactly as they were. Its route can be throttled the
+same way as a follow-up if the same denial-of-service matters there.
+
+### Real output
+
+```
+$ cd packages/db && pnpm exec prisma migrate deploy
+12 migrations found in prisma/migrations
+Applying migration `20261125120000_step_up_attempt`
+All migrations have been successfully applied.
+MIGRATE_EXIT=0
+
+$ cd packages/db && pnpm exec vitest run test/stepUpThrottle.test.ts test/password.test.ts --reporter=verbose
+ ✓ gate 39 > throttles one session without spending the account's failure budget 2330ms
+ ✓ gate 39 > cannot exceed the session limit under parallel attempts 2422ms
+ ✓ gate 39 > throttles an address shared by several accounts 764ms
+ ✓ gate 39 > keeps the account lock as the last resort 380ms
+ ✓ gate 39 > audits a throttled attempt without recording a password check 203ms
+ ✓ password change requires re-authentication > step-up reauthentication uses the same lockout as password change 471ms
+ ✓ gate 37 > sign-in counts, verifies and records atomically > records exactly the failure limit when one account is tried in parallel 151ms
+DB_TSC=0
+DB_TEST=0
+
+$ cd apps/web && pnpm exec vitest run test/stepUp.test.ts --reporter=verbose
+ ✓ settings step-up > answers 429 for a throttled session or address, and writes nothing 1ms
+ ✓ settings step-up > passes a hashed session key and the client address into the check 1ms
+WEB_TSC=0
+WEB_TEST=0
+
+$ cd packages/core && pnpm exec vitest run test/config.test.ts --reporter=verbose
+ ✓ gate 39: step-up is throttled per session and per address first > refuses a session before an account, and an address behind the session 0ms
+CORE_TEST=0
+
+$ pnpm lint
+LINT_EXIT=0
+
+$ pnpm typecheck
+TSC_EXIT=0
+
+$ pnpm test
+ @jobpilot/db:test        Test Files  16 passed (16)
+ @jobpilot/db:test             Tests  76 passed (76)
+ @jobpilot/web:test       Test Files  6 passed (6)
+ @jobpilot/web:test            Tests  43 passed (43)
+ @jobpilot/core:test      Test Files  9 passed (9)
+ @jobpilot/autopilot:test Test Files  4 passed | 1 skipped (5)
+ Tasks:    8 successful, 8 total
+Cached:    0 cached, 8 total
+TEST_EXIT=0
+```
+
+The db suite went from 71 to 76 tests and web from 41 to 43; core keeps nine files.
+The step-up case that used to assert "five failures from one session lock the
+account" now spreads those five failures over five sessions and five addresses, so
+it proves the last-resort lock under the new policy instead of contradicting it.
+The UI was not exercised for this gate: only the data-layer check and its two route
+callers changed.

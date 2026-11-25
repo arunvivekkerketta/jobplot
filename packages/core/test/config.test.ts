@@ -62,3 +62,27 @@ describe("gate 2.6: the lockout threshold is a plain rule", () => {
     expect(isLoginLocked(5)).toBe(true);
   });
 });
+
+describe("gate 39: step-up is throttled per session and per address first", () => {
+  it("refuses a session before an account, and an address behind the session", async () => {
+    const {
+      LOGIN_FAILURE_LIMIT,
+      STEP_UP_IP_FAILURE_LIMIT,
+      STEP_UP_SESSION_FAILURE_LIMIT,
+      stepUpThrottleScope,
+    } = await import("../src/auth-policy.js");
+
+    // One session cannot reach the account cap by itself; the address allowance
+    // is larger because a shared NAT can carry several accounts.
+    expect(STEP_UP_SESSION_FAILURE_LIMIT).toBe(3);
+    expect(STEP_UP_IP_FAILURE_LIMIT).toBe(10);
+    expect(STEP_UP_SESSION_FAILURE_LIMIT).toBeLessThan(LOGIN_FAILURE_LIMIT);
+
+    expect(stepUpThrottleScope({ sessionFailures: 0, ipFailures: 0 })).toBeNull();
+    expect(stepUpThrottleScope({ sessionFailures: 2, ipFailures: 9 })).toBeNull();
+    expect(stepUpThrottleScope({ sessionFailures: 3, ipFailures: 0 })).toBe("SESSION");
+    expect(stepUpThrottleScope({ sessionFailures: 0, ipFailures: 10 })).toBe("IP");
+    // Session is the narrower dimension, so it answers first.
+    expect(stepUpThrottleScope({ sessionFailures: 3, ipFailures: 10 })).toBe("SESSION");
+  });
+});

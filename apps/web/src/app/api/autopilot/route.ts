@@ -69,7 +69,7 @@ export async function POST(req: Request) {
   }
 
   if (parsed.data.action === "unlock") {
-    const denied = await requireStepUp(userId, parsed.data.currentPassword);
+    const denied = await requireStepUp(req, userId, parsed.data.currentPassword);
     if (denied) return denied;
     const result = await updatePortal(userId, parsed.data.portal, true);
     if (!result.ok) {

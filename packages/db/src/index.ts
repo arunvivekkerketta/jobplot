@@ -10,7 +10,9 @@ import {
   decrypt,
   encrypt,
   isLoginLocked,
+  stepUpThrottleScope,
   type JsonResumeProfile,
+  type StepUpThrottleScope,
 } from "@jobpilot/core";
 import { EMBEDDING_MODEL, hashEmbedding, vectorLiteral } from "@jobpilot/core";
 import {
@@ -1129,17 +1131,39 @@ export async function signInWithPassword(input: {
 export type ReauthResult =
   | { status: "OK" }
   | { status: "WRONG_PASSWORD" }
+  | { status: "THROTTLED"; scope: StepUpThrottleScope; retryAfterSeconds: number }
   | { status: "LOCKED" }
   | { status: "UNKNOWN_USER" };
 
 /**
  * Step-up re-authentication for a sensitive action in an already-signed-in
  * session (enabling submissions, switching to AUTOPILOT, unlocking a portal).
- * Throttled and audited like the change-password path (gate 35).
+ *
+ * A stolen session used to be able to spend the whole account failure budget:
+ * five wrong passwords here locked the real owner out for fifteen minutes. The
+ * attempt is now counted on two narrower dimensions first (gate 39):
+ *
+ * - **session**: a hash of the session cookie. Three failures refuse this session
+ *   before the password is even checked, so the owner's other session is untouched.
+ * - **address**: the address the request came from. A larger allowance, because a
+ *   shared NAT can carry several people.
+ *
+ * The account lock is unchanged and stays last: it is only reached when failures
+ * arrive from sessions and addresses no single throttle explains. Because a
+ * throttled attempt is refused before verifying and records nothing, it cannot
+ * advance the account count — one stolen session contributes at most three.
+ *
+ * All three counters are read and written inside one transaction that takes the
+ * two advisory locks and then the user row, always in that order, so parallel
+ * attempts cannot exceed a limit and cannot deadlock each other.
  */
 export async function reauthenticate(input: {
   userId: string;
   password: string;
+  /** Stable per-session id: a hash of the session cookie, never the cookie. */
+  sessionKey: string;
+  /** Address the request came from; "unknown" when no proxy header is present. */
+  ip: string;
 }): Promise<ReauthResult> {
   const user = await prisma.user.findUnique({
     where: { id: input.userId },
@@ -1147,8 +1171,41 @@ export async function reauthenticate(input: {
   });
   if (!user) return { status: "UNKNOWN_USER" };
 
-  const result = await checkPassword(user, input.password);
-  if (result === "WRONG_PASSWORD") {
+  const email = user.email.trim().toLowerCase();
+  const since = new Date(Date.now() - LOGIN_FAILURE_WINDOW_MINUTES * 60_000);
+  // Bounded so a hostile header cannot grow the index without limit.
+  const sessionKey = input.sessionKey.slice(0, 128);
+  const ip = input.ip.slice(0, 64);
+
+  const result = await prisma.$transaction(async (tx): Promise<ReauthResult> => {
+    // `pg_advisory_xact_lock` returns void, so these are executes, not queries.
+    await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`stepup:${sessionKey}`}))`;
+    await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`stepup-ip:${ip}`}))`;
+    await tx.$queryRaw`SELECT id FROM "User" WHERE id = ${user.id} FOR UPDATE`;
+
+    const sessionFailures = await tx.stepUpAttempt.count({
+      where: { sessionKey, ok: false, at: { gte: since } },
+    });
+    const ipFailures = await tx.stepUpAttempt.count({
+      where: { ip, ok: false, at: { gte: since } },
+    });
+    const accountFailures = await tx.loginAttempt.count({
+      where: { email, ok: false, at: { gte: since } },
+    });
+
+    const scope = stepUpThrottleScope({ sessionFailures, ipFailures });
+    if (scope) return { status: "THROTTLED", scope, retryAfterSeconds: 0 };
+    if (isLoginLocked(accountFailures)) return { status: "LOCKED" };
+
+    const ok = await verifyPassword(user.passwordHash, input.password);
+    await tx.stepUpAttempt.create({ data: { userId: user.id, sessionKey, ip, ok } });
+    // Only a password that was actually checked counts toward the account lock.
+    if (!ok) await tx.loginAttempt.create({ data: { email, ok: false } });
+
+    return ok ? { status: "OK" } : { status: "WRONG_PASSWORD" };
+  }, TX_OPTIONS);
+
+  if (result.status === "WRONG_PASSWORD") {
     await writeAudit({
       actor: "USER",
       action: "auth.reauthenticate.failed",
@@ -1158,7 +1215,34 @@ export async function reauthenticate(input: {
       payload: { reason: "step-up reauthentication failed" },
     });
   }
-  return { status: result };
+
+  if (result.status === "THROTTLED") {
+    // The caller gets an answer that says which limit was hit, but never whether
+    // the password was right (nothing was verified).
+    await writeAudit({
+      actor: "USER",
+      action: "auth.reauthenticate.throttled",
+      entityType: "User",
+      entityId: user.id,
+      actorUserId: user.id,
+      payload: { scope: result.scope },
+    });
+    return { ...result, retryAfterSeconds: LOGIN_FAILURE_WINDOW_MINUTES * 60 };
+  }
+
+  // Retention cleanup is unrelated to the caps and stays outside the lock.
+  if (result.status !== "LOCKED") {
+    const cutoff = new Date(
+      Date.now() - LOGIN_ATTEMPT_RETENTION_DAYS * 24 * 60 * 60_000,
+    );
+    // Both tables are swept globally, which the tenant guard cannot express.
+    await withSystemWrites("auth attempt retention sweep", async () => {
+      await prisma.loginAttempt.deleteMany({ where: { at: { lt: cutoff } } });
+      await prisma.stepUpAttempt.deleteMany({ where: { at: { lt: cutoff } } });
+    });
+  }
+
+  return result;
 }
 
 /**

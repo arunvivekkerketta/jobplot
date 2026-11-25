@@ -61,7 +61,7 @@ export async function PUT(req: Request) {
   const enablingSubmit = updates.allowSubmit === true && !before.allowSubmit;
   const enablingAutopilot = updates.mode === "AUTOPILOT" && before.mode !== "AUTOPILOT";
   if (enablingSubmit || enablingAutopilot) {
-    const denied = await requireStepUp(userId, currentPassword);
+    const denied = await requireStepUp(req, userId, currentPassword);
     if (denied) return denied;
   }
 
