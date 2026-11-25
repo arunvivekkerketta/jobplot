@@ -10,8 +10,12 @@ import {
   decrypt,
   encrypt,
   isLoginLocked,
+  sessionExpiryFrom,
+  sessionState,
+  shouldTouchSession,
   stepUpThrottleScope,
   type JsonResumeProfile,
+  type SessionState,
   type StepUpThrottleScope,
 } from "@jobpilot/core";
 import { EMBEDDING_MODEL, hashEmbedding, vectorLiteral } from "@jobpilot/core";
@@ -1008,6 +1012,147 @@ export async function recordLoginAttempt(email: string, ok: boolean): Promise<vo
   await prisma.loginAttempt.create({ data: { email: normalized, ok } });
   const cutoff = new Date(Date.now() - LOGIN_ATTEMPT_RETENTION_DAYS * 24 * 60 * 60_000);
   await prisma.loginAttempt.deleteMany({ where: { at: { lt: cutoff } } });
+}
+
+export interface SessionSummary {
+  id: string;
+  createdAt: Date;
+  lastSeenAt: Date;
+  expiresAt: Date;
+  ip: string | null;
+  userAgent: string | null;
+  state: SessionState;
+  current: boolean;
+}
+
+/**
+ * Opens a device session at sign-in (gate 40). The absolute deadline is stamped
+ * here and never extended; the JWT carries the returned id as `sid`.
+ */
+export async function createSession(input: {
+  userId: string;
+  ip?: string | null;
+  userAgent?: string | null;
+  now?: Date;
+}): Promise<{ id: string; expiresAt: Date }> {
+  const now = input.now ?? new Date();
+  return prisma.session.create({
+    data: {
+      userId: input.userId,
+      // Bounded: a hostile header must not grow a column without limit.
+      ip: input.ip?.slice(0, 64) ?? null,
+      userAgent: input.userAgent?.slice(0, 300) ?? null,
+      createdAt: now,
+      lastSeenAt: now,
+      expiresAt: sessionExpiryFrom(now),
+    },
+    select: { id: true, expiresAt: true },
+  });
+}
+
+/**
+ * Why a given token may not be used, or null when it names no session of this
+ * account. Always scoped to the user, so another account's session id answers
+ * exactly like an id that does not exist.
+ */
+export async function sessionStatus(input: {
+  sessionId: string;
+  userId: string;
+  now?: Date;
+}): Promise<SessionState | null> {
+  const row = await prisma.session.findFirst({
+    where: { id: input.sessionId, userId: input.userId },
+    select: { createdAt: true, lastSeenAt: true, expiresAt: true, revokedAt: true },
+  });
+  if (!row) return null;
+  return sessionState({ now: input.now ?? new Date(), ...row });
+}
+
+/** Moves `lastSeenAt` forward, at most once a minute (see `shouldTouchSession`). */
+export async function touchSession(input: {
+  sessionId: string;
+  userId: string;
+  now?: Date;
+}): Promise<boolean> {
+  const now = input.now ?? new Date();
+  const row = await prisma.session.findFirst({
+    where: { id: input.sessionId, userId: input.userId, revokedAt: null },
+    select: { lastSeenAt: true },
+  });
+  if (!row || !shouldTouchSession(row.lastSeenAt, now)) return false;
+
+  const updated = await prisma.session.updateMany({
+    where: { id: input.sessionId, userId: input.userId, revokedAt: null },
+    data: { lastSeenAt: now },
+  });
+  return updated.count === 1;
+}
+
+/**
+ * Kills exactly one device. Idempotent: revoking twice answers with the same
+ * timestamp, while another account's session id is indistinguishable from one
+ * that does not exist (`null`).
+ */
+export async function revokeSession(input: {
+  sessionId: string;
+  userId: string;
+  reason?: string;
+  now?: Date;
+}): Promise<{ id: string; revokedAt: Date } | null> {
+  const now = input.now ?? new Date();
+  const updated = await prisma.session.updateMany({
+    where: { id: input.sessionId, userId: input.userId, revokedAt: null },
+    data: { revokedAt: now, revokedReason: input.reason?.slice(0, 120) ?? "user" },
+  });
+  if (updated.count === 1) return { id: input.sessionId, revokedAt: now };
+
+  const existing = await prisma.session.findFirst({
+    where: { id: input.sessionId, userId: input.userId, revokedAt: { not: null } },
+    select: { id: true, revokedAt: true },
+  });
+  return existing?.revokedAt ? { id: existing.id, revokedAt: existing.revokedAt } : null;
+}
+
+/** The device list: every session of this account, newest first. */
+export async function listSessions(input: {
+  userId: string;
+  currentSessionId?: string | null;
+  now?: Date;
+}): Promise<SessionSummary[]> {
+  const now = input.now ?? new Date();
+  const rows = await prisma.session.findMany({
+    where: { userId: input.userId },
+    orderBy: { createdAt: "desc" },
+    take: 100,
+    select: {
+      id: true,
+      createdAt: true,
+      lastSeenAt: true,
+      expiresAt: true,
+      ip: true,
+      userAgent: true,
+      revokedAt: true,
+    },
+  });
+
+  return rows.map((row) => ({
+    id: row.id,
+    createdAt: row.createdAt,
+    lastSeenAt: row.lastSeenAt,
+    expiresAt: row.expiresAt,
+    ip: row.ip,
+    userAgent: row.userAgent,
+    state: sessionState({ now, ...row }),
+    current: row.id === input.currentSessionId,
+  }));
+}
+
+/** Drops rows whose absolute deadline passed long ago, so the table stays bounded. */
+export async function pruneSessions(before: Date): Promise<number> {
+  return withSystemWrites("session retention sweep", async () => {
+    const { count } = await prisma.session.deleteMany({ where: { expiresAt: { lt: before } } });
+    return count;
+  });
 }
 
 export type PasswordChangeResult =

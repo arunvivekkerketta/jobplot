@@ -1,6 +1,7 @@
 import { prisma } from "@jobpilot/db";
 import { requireUser } from "@/lib/session";
 import SettingsForm from "./SettingsForm";
+import SessionsPanel from "./SessionsPanel";
 
 export const metadata = { title: "Settings" };
 
@@ -30,6 +31,7 @@ export default async function SettingsPage() {
           allowSubmit: settings.allowSubmit,
         }}
       />
+      <SessionsPanel />
     </div>
   );
 }

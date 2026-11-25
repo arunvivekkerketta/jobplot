@@ -23,6 +23,7 @@ model User {
   applications  Application[]
   resetTokens   PasswordResetToken[]
   stepUpAttempts StepUpAttempt[]
+  sessions      Session[]
 }
 
 /// A single-use password reset link. Only the SHA-256 hash of the token is
@@ -191,6 +192,25 @@ model StepUpAttempt {
   @@index([sessionKey, at])
   @@index([ip, at])
   @@index([userId, at])
+}
+
+/// One signed-in browser (gate 40). The JWT carries this row's id, so the owner
+/// can kill a single stolen device while every other session keeps working.
+/// `expiresAt` is the absolute deadline: set at creation, never extended.
+model Session {
+  id            String    @id @default(cuid())
+  userId        String
+  user          User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  userAgent     String?
+  ip            String?
+  createdAt     DateTime  @default(now())
+  lastSeenAt    DateTime  @default(now())
+  expiresAt     DateTime
+  revokedAt     DateTime?
+  revokedReason String?
+
+  @@index([userId, createdAt])
+  @@index([expiresAt])
 }
 
 model AnswerBankEntry {

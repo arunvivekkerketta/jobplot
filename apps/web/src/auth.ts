@@ -1,6 +1,13 @@
 import NextAuth from "next-auth";
 import Credentials from "next-auth/providers/credentials";
-import { prisma, signInWithPassword } from "@jobpilot/db";
+import {
+  createSession,
+  prisma,
+  sessionStatus,
+  signInWithPassword,
+  touchSession,
+} from "@jobpilot/db";
+import { clientIp } from "@/lib/client-ip";
 
 export const { handlers, auth, signIn, signOut } = NextAuth({
   trustHost: true,
@@ -17,7 +24,7 @@ export const { handlers, auth, signIn, signOut } = NextAuth({
         email: { label: "Email", type: "email" },
         password: { label: "Password", type: "password" },
       },
-      async authorize(credentials) {
+      async authorize(credentials, request) {
         const rawEmail = credentials?.email;
         const password = credentials?.password;
         if (typeof rawEmail !== "string" || typeof password !== "string") return null;
@@ -32,11 +39,21 @@ export const { handlers, auth, signIn, signOut } = NextAuth({
         const result = await signInWithPassword({ email, password });
         if (result.status !== "OK") return null;
 
+        // Gate 40: this sign-in becomes its own row, so the owner can revoke this
+        // device later without touching the others. The address and user agent are
+        // what the device list shows.
+        const session = await createSession({
+          userId: result.user.id,
+          ip: clientIp(request),
+          userAgent: request.headers.get("user-agent"),
+        });
+
         return {
           id: result.user.id,
           email: result.user.email,
           name: result.user.email,
           sessionVersion: result.user.sessionVersion,
+          sessionId: session.id,
         };
       },
     }),
@@ -48,12 +65,24 @@ export const { handlers, auth, signIn, signOut } = NextAuth({
         // The version this token is signed with. A password change or reset
         // bumps the stored value, and the next read below rejects this token.
         token.sv = (user as { sessionVersion?: number }).sessionVersion ?? 0;
+        // The session row this token belongs to (gate 40).
+        token.sid = (user as { sessionId?: string }).sessionId ?? null;
         return token;
       }
 
       const uid = typeof token.uid === "string" ? token.uid : null;
-      // A token this stack did not issue cannot name an account.
-      if (!uid) return null;
+      const sid = typeof token.sid === "string" ? token.sid : null;
+      // A token this stack did not issue cannot name an account, and a token from
+      // before per-session revocation names no device that could be checked.
+      if (!uid || !sid) return null;
+
+      // Per-device revocation and both timeouts are enforced here, on every read,
+      // so a killed device stops working immediately instead of when its JWT
+      // happens to expire. `touchSession` moves the idle clock at most once a
+      // minute, so a busy session is not a write on every request.
+      const state = await sessionStatus({ sessionId: sid, userId: uid });
+      if (state !== "ACTIVE") return null;
+      await touchSession({ sessionId: sid, userId: uid });
 
       // JWTs are stateless, so the only way to revoke one is to ask the database
       // on every session read. Returning null makes Auth.js clear the cookie and
@@ -68,6 +97,7 @@ export const { handlers, auth, signIn, signOut } = NextAuth({
     },
     async session({ session, token }) {
       if (token.uid) session.user.id = String(token.uid);
+      if (typeof token.sid === "string") session.sessionId = token.sid;
       return session;
     },
   },

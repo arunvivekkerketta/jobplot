@@ -1,4 +1,5 @@
 export * from "./auth-policy.js";
+export * from "./session-policy.js";
 export * from "./config.js";
 export * from "./crypto.js";
 export * from "./time.js";

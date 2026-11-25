@@ -8,14 +8,22 @@ import { isSameOriginRequest } from "@/lib/origin";
  * session. Centralising it means a new route cannot silently ship without the
  * cross-site check that only the Auto-Pilot route used to have (M1).
  */
+/** The verified caller: the account, and the device session the token names. */
+export interface GuardedRequest {
+  userId: string;
+  /** Null only for a token issued before per-session revocation (gate 40). */
+  sessionId: string | null;
+}
+
 export async function requireUserRequest(
   req: Request,
-): Promise<{ userId: string } | Response> {
+): Promise<GuardedRequest | Response> {
   const session = await auth();
   const userId = session?.user?.id;
   if (!userId) {
     return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
   }
+  const sessionId = session?.sessionId ?? null;
 
   if (req.method !== "GET") {
     if (!isSameOriginRequest(req)) {
@@ -33,5 +41,5 @@ export async function requireUserRequest(
     }
   }
 
-  return { userId };
+  return { userId, sessionId };
 }

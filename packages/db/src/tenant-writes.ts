@@ -18,6 +18,7 @@ export const TENANT_OWNERS = {
   Application: "userId",
   AutopilotRun: "userId",
   PasswordResetToken: "userId",
+  Session: "userId",
   GapReport: "userId",
   Fact: "profile.userId",
   ResumeVersion: "profile.userId",

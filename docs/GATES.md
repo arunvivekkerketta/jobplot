@@ -4345,3 +4345,138 @@ account" now spreads those five failures over five sessions and five addresses, 
 it proves the last-resort lock under the new policy instead of contradicting it.
 The UI was not exercised for this gate: only the data-layer check and its two route
 callers changed.
+
+## Gate 40: per-session revocation, a device list, and the two timeouts
+
+### GATES LEDGER
+
+| Gate # | Sub-Task Name | Observable Outcome | Expected Proof | Status |
+|---|---|---|---|---|
+| 40.1 | Session lifetime policy in core | Idle and absolute deadlines are one testable rule | `SESSION_IDLE_TIMEOUT_MINUTES`, `SESSION_ABSOLUTE_TIMEOUT_HOURS`, `sessionState`, `sessionExpiryFrom`, `shouldTouchSession` | [MET] |
+| 40.2 | Sessions are rows | A sign-in creates a session row with its own id, absolute deadline and last-seen time | `Session` model + migration; `createSession` returns id + expiresAt | [MET] |
+| 40.3 | The JWT names its session | A token carries `sid`; a token without one, or naming a revoked/expired/foreign session, is refused | `auth.ts` jwt callback returns null; web test | [MET] |
+| 40.4 | Idle timeout | A session untouched past the idle window stops authenticating, even with a valid JWT | db test: `sessionStatus` → `IDLE_EXPIRED`; jwt test | [MET] |
+| 40.5 | Absolute timeout | A session past its absolute deadline stops authenticating even if it was active a second ago | db test: `sessionStatus` → `ABSOLUTE_EXPIRED`; policy test | [MET] |
+| 40.6 | Revoke one session | Revoking session B leaves session A working; another account cannot revoke or see B | db test: two sessions, revoke B → B refused, A `ACTIVE`; foreign revoke → null, unchanged | [MET] |
+| 40.7 | Device list | The owner sees their sessions with device, address, last seen and which one is current | `listSessions` + `GET /api/sessions` (no-store) + web test | [MET] |
+| 40.8 | Revoke endpoint | `DELETE /api/sessions/:id` revokes one session, 404s a foreign id, audits it | route + web test | [MET] |
+| 40.9 | Owner-facing UI | Settings lists devices with a revoke button, marking the current one | `SessionsPanel.tsx` on `/settings` | [MET] |
+| 40.10 | Existing gates green | lint, typecheck, full suite | real output below | [MET] |
+
+### One row per browser, checked on every read
+
+The JWT strategy had exactly one revocation switch: `sessionVersion`, bumped by a
+password change, which signs out *everywhere*. There was no way to drop the one
+cookie that was stolen and keep working, and no record of what was signed in at
+all.
+
+A sign-in now writes a `Session` row and stamps its id into the token as `sid`:
+
+```
+Session { id, userId, userAgent, ip, createdAt, lastSeenAt, expiresAt, revokedAt }
+JWT     { uid, sv, sid }
+```
+
+Every authenticated read asks the database about that row
+(`sessionStatus`), then `touchSession` moves the idle clock — at most once a
+minute, so a page load is not a write. The jwt callback returns `null` for
+
+- a session the owner revoked (`REVOKED`),
+- one untouched for 30 minutes (`IDLE_EXPIRED`),
+- one past its eight-hour deadline (`ABSOLUTE_EXPIRED`),
+- a session id that belongs to another account or does not exist (same answer),
+- a token with no `sid` at all.
+
+`null` is what makes Auth.js clear the cookie, so this is server-side revocation,
+not a client hint. The eight-hour absolute deadline matches the Auth.js `maxAge`,
+which keeps the two expiry answers equal.
+
+A token minted before this gate has no session to check and is refused once; every
+existing browser signs in again. That is the one deliberate cost of moving from a
+stateless token to a checked one.
+
+### Revoking one device, not all of them
+
+`revokeSession` matches `{ id, userId, revokedAt: null }`. A foreign id therefore
+matches nothing and answers `null`, which the route turns into the same 404 an
+unknown id gets — the second tenant in the test proves the row is untouched. The
+current session can be revoked too (the page calls it "Sign out"), reported back as
+`self: true`. Revoking twice is idempotent rather than an error. `Session` is in
+`TENANT_OWNERS` from gate 38, so all of these writes carry the owner predicate and
+the retention sweep (`pruneSessions`) is the one explicit system scope.
+
+The device list is `GET /api/sessions`: the caller's sessions, newest first, with
+the address, a readable device name, last-seen time, state and `current`. It is
+`no-store` and scoped by the session's account, never a query parameter. The
+`/settings` panel renders it with a Revoke button per row.
+
+### What was not done
+
+- `requireStepUp` still keys its per-session throttle on the cookie hash from gate
+  39. Now that a `sid` exists it could use that instead; the hash is stable for the
+  life of a session, so this is tidiness rather than a hole.
+- No "revoke all other sessions" button. The password change already does that.
+- Nothing prunes actively; `pruneSessions(before)` exists for a scheduler call and
+  is tested, but no cron entry calls it yet.
+
+### Real output
+
+```
+$ cd packages/db && pnpm exec prisma migrate deploy
+13 migrations found in prisma/migrations
+Applying migration `20261125140000_session`
+All migrations have been successfully applied.
+MIGRATE_EXIT=0
+
+$ cd packages/core && pnpm exec vitest run test/sessionPolicy.test.ts --reporter=verbose
+ ✓ gate 40: idle and absolute session timeouts > keeps a session that is being used inside both windows 1ms
+ ✓ gate 40: idle and absolute session timeouts > ends a session that has been idle for the idle window 0ms
+ ✓ gate 40: idle and absolute session timeouts > ends a session at the absolute deadline however busy it was 0ms
+ ✓ gate 40: idle and absolute session timeouts > reports revocation ahead of either deadline 0ms
+ ✓ gate 40: idle and absolute session timeouts > moves lastSeenAt at most once a minute 0ms
+CORE_TEST=0
+
+$ cd packages/db && pnpm exec vitest run test/sessions.test.ts --reporter=verbose
+ ✓ opens a session with its own id and an absolute deadline 2266ms
+ ✓ ends a session that idled past the window, and a touch inside it keeps it alive 6ms
+ ✓ ends a session at its absolute deadline however recently it was used 6ms
+ ✓ revokes one device and leaves the other working 9ms
+ ✓ lists only this account's sessions and marks the current one 6ms
+ ✓ prunes only sessions whose absolute deadline is long past 5ms
+      Tests  6 passed (6)
+DB_TEST=0
+
+$ cd apps/web && pnpm exec vitest run test/sessionsRoute.test.ts test/sessionRevocation.test.ts test/guard.test.ts --reporter=verbose
+ ✓ gate 40: a token names one session, and every read checks it > refuses a revoked, idle or expired session even with a valid JWT 1ms
+ ✓ gate 40: a token names one session, and every read checks it > refuses a token issued before per-device revocation existed 0ms
+ ✓ sign-in is one atomic check (gate 37) > maps an accepted password onto the Auth.js user and opens a session 1ms
+ ✓ GET /api/sessions: the owner's device list (gate 40) > returns the caller's sessions with the current one marked, uncached 5ms
+ ✓ DELETE /api/sessions/:id: kill one device (gate 40) > revokes another device of the caller and audits it 3ms
+ ✓ DELETE /api/sessions/:id: kill one device (gate 40) > answers 404 for an id this account does not own, without auditing 1ms
+WEB_TSC=0
+WEB_TEST=0
+
+$ pnpm lint
+LINT_EXIT=0
+
+$ pnpm typecheck
+TSC_EXIT=0
+
+$ pnpm test
+ @jobpilot/db:test        Test Files  17 passed (17)
+ @jobpilot/db:test             Tests  82 passed (82)
+ @jobpilot/web:test       Test Files  7 passed (7)
+ @jobpilot/web:test            Tests  52 passed (52)
+ @jobpilot/core:test      Test Files  10 passed (10)
+ @jobpilot/core:test           Tests  56 passed (56)
+ @jobpilot/autopilot:test Test Files  4 passed | 1 skipped (5)
+ Tasks:    8 successful, 8 total
+TEST_EXIT=0
+```
+
+The db suite went from 76 to 82 tests, web from 43 to 52, and core gained a tenth
+file. One earlier full run of the same command failed on two unrelated 5-second
+timeouts (`auditChain`, `jobs`); the db suite alone passed 82/82 immediately after,
+and the re-run above is green, so the timeouts were load on this OneDrive folder,
+not the change. The UI was not clicked through: the panel's markup and the API it
+calls are tested, but the rendered device list was not viewed.
