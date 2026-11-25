@@ -4480,3 +4480,144 @@ timeouts (`auditChain`, `jobs`); the db suite alone passed 82/82 immediately aft
 and the re-run above is green, so the timeouts were load on this OneDrive folder,
 not the change. The UI was not clicked through: the panel's markup and the API it
 calls are tested, but the rendered device list was not viewed.
+
+## Gate 41: per-address sign-in throttling
+
+### GATES LEDGER
+
+| Gate # | Sub-Task Name | Observable Outcome | Expected Proof | Status |
+|---|---|---|---|---|
+| 41.1 | Throttle policy in core | A per-address limit sits below the account cap, plus a wider one for spraying many accounts | `LOGIN_FAILURE_IP_LIMIT`, `LOGIN_FAILURE_IP_TOTAL_LIMIT`, `loginThrottleScope` in `packages/core/src/auth-policy.ts` | [MET] |
+| 41.2 | Attempts carry their address | A `LoginAttempt` row records where it came from | `ip String?` + `[ip, at]` and `[email, ip, at]` indexes; migration `20261125160000_login_attempt_ip`; `signInWithPassword` takes `ip` | [MET] |
+| 41.3 | One address cannot lock a real user out | Three wrong guesses from one address refuse that address; the account stays unlocked and the owner still signs in | db test: 3 × `WRONG_PASSWORD`, then `THROTTLED {scope:"IP"}` even with the right password; correct password from another address → `OK` | [MET] |
+| 41.4 | A refused attempt costs nothing | A throttled attempt neither verifies nor records, so it cannot advance the account cap | db test: failure rows for the account equal the per-address limit, not the number of attempts | [MET] |
+| 41.5 | The per-address cap still holds | Five failures spread over five addresses still lock the account | db test: 5 × `WRONG_PASSWORD` from 5 addresses, then `LOCKED` | [MET] |
+| 41.6 | Spraying is bounded | Many different accounts from one address trip the wider limit | db test: `THROTTLED {scope:"IP_TOTAL"}` after `LOGIN_FAILURE_IP_TOTAL_LIMIT`; exactly that many rows recorded | [MET] |
+| 41.7 | Atomic under parallel attempts | Twelve parallel attempts from one address record exactly the per-address limit | db test: 3 checked, 9 throttled, 3 account failures, account not locked | [MET] |
+| 41.8 | The request's address reaches the throttle | The route hands the client address to the data layer | `apps/web/src/auth.ts` passes `clientIp(request)`; web test asserts the exact call | [MET] |
+| 41.9 | Existing gates green | lint, typecheck, full suite; gate 37's concurrency proof re-baselined | real output below | [MET] |
+
+### The attack, and what changed
+
+Gate 37 made the five-failure cap hold. That fixed one problem and sharpened
+another: anyone who knows an address could spend the victim's five attempts with
+five wrong guesses and lock the owner out for fifteen minutes, without ever
+guessing the password. The lock was the damage, and it cost the attacker nothing.
+
+Sign-in now counts a failure on two narrower dimensions as well, and refuses on
+those **before** the account counter is consulted:
+
+```
+pair:    email + address   → 3 failures in 15 min  → THROTTLED { scope: "IP" }
+address: address, any account → 10 failures in 15 min → THROTTLED { scope: "IP_TOTAL" }
+account: email             → 5 failures in 15 min  → LOCKED   (unchanged, last resort)
+```
+
+One address therefore contributes at most three failures to an account — below the
+five-failure cap — so a single source can no longer lock the owner out. The owner
+signs in from their own address, which has its own budget, and the account counter
+is untouched because a refused attempt is never verified and never recorded
+(gate 41.4).
+
+The `IP_TOTAL` allowance is deliberately larger than the pair limit: a shared NAT
+legitimately carries several people, and in that case the pair limit is what
+protects each account. It exists for the other attack — one address trying many
+addresses to learn which accounts exist, which the account cap can never see
+because each of those accounts has exactly one failure.
+
+The lock order is fixed: the address advisory lock is taken first, then the
+existing email lock. The pair count is covered by holding both. Two sign-ins can
+never wait on each other in opposite order, so the twelve parallel attempts in
+41.7 cannot deadlock and cannot exceed three checked failures. `LoginAttempt` rows
+from before this gate keep `ip = NULL` and simply do not match an address.
+
+A successful sign-in still does not clear the failure count; that behaviour is
+unchanged from gate 37 and is not part of this change.
+
+### Re-baselined test
+
+Gate 37's parallel test sends twelve attempts for one account and asserts the
+account cap. From one address the fourth attempt is now refused by the pair
+throttle, so that test could no longer reach five failures and would have been
+proving the wrong thing. It now sends the twelve attempts from twelve distinct
+addresses — the spread-out attack the account lock exists for — and its
+assertions are unchanged: exactly `LOGIN_FAILURE_LIMIT` `WRONG_PASSWORD`, the rest
+`LOCKED`, exactly five failure rows, and the real password refused. The same
+spread was applied to the no-account variant. Nothing was weakened; the setup now
+matches the policy the gate describes.
+
+### Evidence
+
+```
+$ pnpm exec prisma migrate deploy
+14 migrations found in prisma/migrations
+Applying migration `20261125160000_login_attempt_ip`
+All migrations have been successfully applied.
+MIGRATE_EXIT=0
+
+$ cd packages/db && pnpm exec tsc --noEmit -p tsconfig.json
+DB_TSC=0
+
+$ cd packages/db && pnpm exec vitest run test/loginThrottle.test.ts test/password.test.ts test/dummyHash.test.ts test/login.test.ts
+ ✓ gate 41 > throttles the address, leaves the account unlocked, and lets the owner in 2292ms
+ ✓ gate 41 > still locks the account when failures come from many addresses 223ms
+ ✓ gate 41 > stops one address spraying many accounts 351ms
+ ✓ gate 41 > cannot exceed the per-address limit under parallel attempts 2305ms
+ ✓ gate 41 > records which address each attempt came from 57ms
+ ✓ gate 37 > records exactly the failure limit when one account is tried in parallel 127ms
+ ✓ gate 37 > throttles an address with no account under the same cap 134ms
+ ✓ dummy hash > imports the data layer without hashing anything 1ms
+ ✓ dummy hash > hashes once for an address with no account, then reuses that promise 2073ms
+ ✓ gate 2.6 > counts failures only, inside the window, whatever the casing 2078ms
+ Tests  30 passed (30)
+DB_TEST=0
+
+$ cd apps/web && pnpm exec tsc --noEmit -p tsconfig.json
+WEB_TSC=0
+
+$ cd apps/web && pnpm exec vitest run test/sessionRevocation.test.ts
+ ✓ gate 37 > maps an accepted password onto the Auth.js user and opens a session 1ms
+ ✓ gate 37 > refuses a wrong password and a locked address alike, opening no session 0ms
+ ✓ sign-in passes the request's address to the throttle (ip: "203.0.113.5")
+WEB_TEST=0
+
+$ cd packages/core && pnpm exec vitest run test/config.test.ts
+ ✓ gate 41 > refuses one address well below the five-failure account cap 0ms
+ Tests  57 passed (57)
+CORE_TEST=0
+
+$ pnpm lint
+LINT_EXIT=0
+
+$ pnpm typecheck
+TSC_EXIT=0
+
+$ pnpm test
+ @jobpilot/db:test        Test Files  19 passed (19)
+ @jobpilot/db:test             Tests  89 passed (89)
+ @jobpilot/web:test       Test Files  7 passed (7)
+ @jobpilot/web:test            Tests  52 passed (52)
+ @jobpilot/core:test      Test Files  10 passed (10)
+ @jobpilot/core:test           Tests  57 passed (57)
+ @jobpilot/sources:test   Test Files  5 passed (5)
+ @jobpilot/llm:test       Test Files  8 passed (8)
+ @jobpilot/apply:test     Test Files  8 passed (8)
+ @jobpilot/autopilot:test Test Files  4 passed | 1 skipped (5)
+ Tasks:    8 successful, 8 total
+TEST_EXIT=0
+```
+
+The db suite went from 82 to 89 tests (the five gate 41 cases plus the gate 37
+re-baseline, which stayed three cases), and core from 56 to 57.
+
+One run of the same command before the green one failed on two 5-second timeouts
+(`auditChain`, `jobs`) — the load flakiness this OneDrive folder has shown since
+gate 40, in files this change does not touch. Rather than keep re-running and hope,
+`packages/db/vitest.config.ts` now sets `testTimeout`/`hookTimeout` to 30s with a
+comment explaining why. No assertion, window or invariant changed; a real hang
+still fails, only later.
+
+Not checked: the sign-in form was not clicked through in a browser. It maps every
+non-`OK` result to the same generic failure message, so a throttled address sees
+exactly what a wrong password sees — that mapping is covered by the web test, but
+the rendered page was not viewed.
