@@ -4621,3 +4621,145 @@ Not checked: the sign-in form was not clicked through in a browser. It maps ever
 non-`OK` result to the same generic failure message, so a throttled address sees
 exactly what a wrong password sees — that mapping is covered by the web test, but
 the rendered page was not viewed.
+
+---
+
+## Gate 42: only the data layer opens a database path
+
+### GATES LEDGER
+
+| Gate # | Sub-Task Name | Observable Outcome | Expected Proof | Status |
+|---|---|---|---|---|
+| 42.1 | The guard exists and sees the tree | A test walks every app, package and script file outside `packages/db` | `packages/db/test/dbAccessGuard.test.ts`; scan count > 100; every exemption path is present in the walk | [MET] |
+| 42.2 | No forged Prisma client | `new PrismaClient` outside the data layer fails the suite | rule `prisma-client`, file:line reported | [MET] |
+| 42.3 | No raw SQL through Prisma | `$executeRaw`, `$executeRawUnsafe`, `$queryRaw`, `$queryRawUnsafe` outside the data layer fail | rule `prisma-raw` | [MET] |
+| 42.4 | No raw write SQL of its own | A string carrying `INSERT INTO` / `UPDATE … SET` / `DELETE FROM` / `TRUNCATE` / `MERGE INTO` / `COPY … FROM` outside the data layer fails | rule `raw-write-sql` | [MET] |
+| 42.5 | No second driver | Importing `pg`, `pg-boss`, `postgres`, `mysql2`, `sqlite3`, `kysely`, `knex` or `drizzle-orm` outside the data layer fails unless exempted with a reason | rule `other-driver`; three pg-boss sites exempted, each with the reason | [MET] |
+| 42.6 | Exemptions cannot rot | An exemption that no longer matches a violation fails, so it cannot hide a future one | stale-exemption test | [MET] |
+| 42.7 | The guard is not vacuous | The same scanner still flags the data layer's own client construction and raw SQL, and each text rule fires on a sample | `packages/db/src/index.ts`, `seed.ts`, `auditChain.test.ts` scanned directly; both samples match | [MET] |
+| 42.8 | It fails on a real violation | A forged client added outside `packages/db` turns the suite red, naming the file and line; removing it turns it green again | mutation run below | [MET] |
+| 42.9 | Existing gates green | lint, typecheck, full suite | real output below | [MET] |
+
+### The hole this closes
+
+Gate 38 made tenant writes fail closed, and gate 33 made tenant reads deny-by-default,
+but both live in one place: the Prisma client extension exported by `@jobpilot/db`.
+Anything that builds a second client, sends raw SQL through the client, or opens
+another driver never enters that pipeline. Nothing in the type system notices —
+`new PrismaClient()` type-checks fine in a route handler — and no behavioural test
+would either, because the query it sends is a perfectly valid one.
+
+Gate 33 even said so in its own Limits: "raw SQL (`$queryRaw`/`$executeRaw`) and
+writes are out of scope". This gate is that missing half. It is a source scan, run
+in the ordinary test suite, with four rules:
+
+```
+prisma-client   new PrismaClient            → only packages/db may construct one
+prisma-raw      .$executeRaw / .$queryRaw   → raw SQL never reaches the extension
+raw-write-sql   INSERT/UPDATE/DELETE/...    → inline write SQL, however it is sent
+other-driver    pg, pg-boss, postgres, ...  → a second connection to the same database
+```
+
+`packages/db` is exempt as a whole, because that is where the client belongs: the
+singleton lives in `src/index.ts`, `src/seed.ts` needs an unguarded client for
+bootstrap data, and the db tests disable audit triggers with `$executeRawUnsafe` to
+prove the triggers work.
+
+Comments are stripped before matching, keeping line numbers, so a doc comment that
+mentions `$executeRaw` is not a call — while a real one on the same line still
+counts. That matters here: several of these files discuss raw SQL in prose.
+
+### Exemptions, and why they are not holes
+
+Three files import `pg-boss`, and each is listed with its reason in the test:
+
+- `apps/worker/src/index.ts` — the worker process runs the queue.
+- `packages/autopilot/src/queue.ts` — the queue wrapper itself.
+- `apps/web/src/lib/in-process-worker.ts` — the opt-in in-process worker for local development.
+
+pg-boss owns its own `pgboss` schema and never names a tenant model; every tenant
+row those processes touch goes through `@jobpilot/db`. They are exempted rather than
+ignored so the guard is honest about the known bypasses, and an exemption that
+stops matching fails the suite.
+
+### Evidence
+
+```
+$ cd packages/db && pnpm exec vitest run test/dbAccessGuard.test.ts
+ ✓ gate 42 > scans the real application tree 1ms
+ ✓ gate 42 > rules are not vacuous: they fire on the data layer's own sources 3ms
+ ✓ gate 42 > no file outside packages/db forges its own database path 0ms
+ ✓ gate 42 > does not leave stale exemptions behind 0ms
+ Test Files  1 passed (1)
+      Tests  4 passed (4)
+```
+
+Mutation proof — a route-adjacent file outside the data layer, added on purpose:
+
+```
+$ cat apps/web/src/lib/guard-probe.ts
+import { PrismaClient } from "@prisma/client";
+const probe = new PrismaClient();
+export async function probeWrite(): Promise<unknown> {
+  await probe.$executeRawUnsafe('DELETE FROM "Application"');
+  return probe.$queryRawUnsafe('UPDATE "Application" SET status = $1', "SUBMITTED");
+}
+
+$ cd packages/db && pnpm exec vitest run test/dbAccessGuard.test.ts
+AssertionError: Everything outside packages/db must reach the database through `prisma`
+from @jobpilot/db, which installs the tenant-write guard. …: expected [ …(5) ] to deeply equal []
++ "apps/web/src/lib/guard-probe.ts:3 constructs its own PrismaClient …"
++ "apps/web/src/lib/guard-probe.ts:6 sends raw SQL through Prisma …"
++ "apps/web/src/lib/guard-probe.ts:6 carries raw write SQL of its own …"
++ "apps/web/src/lib/guard-probe.ts:7 sends raw SQL through Prisma …"
++ "apps/web/src/lib/guard-probe.ts:7 carries raw write SQL of its own …"
+      Tests  1 failed | 3 passed (4)
+PROBE_EXIT=1
+
+$ rm apps/web/src/lib/guard-probe.ts
+```
+
+The probe is deleted again; `git status` shows only the new test file.
+
+Full gates, after the probe was removed:
+
+```
+$ pnpm lint
+LINT_EXIT=0
+
+$ pnpm typecheck
+TSC_EXIT=0
+
+$ pnpm test
+ @jobpilot/db:test        Test Files  20 passed (20)
+ @jobpilot/db:test             Tests  93 passed (93)
+ @jobpilot/web:test       Test Files  7 passed (7)
+ @jobpilot/web:test            Tests  52 passed (52)
+ @jobpilot/core:test      Test Files  10 passed (10)
+ @jobpilot/core:test      Tests  57 passed (57)
+ @jobpilot/sources:test   Tests  34 passed (34)
+ @jobpilot/llm:test       Tests  58 passed (58)
+ @jobpilot/apply:test     Tests  73 passed (73)
+ @jobpilot/render:test    Tests  25 passed (25)
+ @jobpilot/autopilot:test Test Files  4 passed | 1 skipped (5)
+ Tasks:    8 successful, 8 total
+TEST_EXIT=0
+```
+
+The db suite went from 19 files / 89 tests to 20 files / 93 tests.
+
+### Limits
+
+- DDL and database-management tooling are out of scope: `apps/web/scripts/e2e-db.mjs`
+  drops and recreates the `_e2e` database through the Prisma CLI before Playwright
+  starts, and `scripts/gate24-integration.mjs` applies migrations to it. Those target
+  a name-checked `_e2e` database and run no application query, so they cannot reach a
+  tenant row through a guarded path — but the guard would not stop a script from
+  adding one either. The rules cover row writes, not `DROP`/`CREATE`.
+- This is a textual guard. It proves no such call is written in these files; it does
+  not prove an escaped string, a dynamic import or a vendored dependency cannot reach
+  the database. Gate 38's runtime extension remains the enforcement; this test makes
+  the bypass impossible to add by accident.
+- `.mjs` scripts under `scripts/` and `apps/web/scripts/` are scanned, but
+  `docs/`, `.github/` and `packages/db/prisma/migrations/` are not: SQL migrations are
+  supposed to be SQL, and they run as the schema, not as application code.
