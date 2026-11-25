@@ -928,20 +928,42 @@ export type PasswordChangeResult =
  * One throttled password check shared by every step-up path. Failures count
  * against the same per-address login lockout, so a stolen session cannot turn
  * any of these endpoints into an unthrottled password oracle.
+ *
+ * The count, the verify and the insert happen in one transaction holding a lock
+ * on the user row (gate 36). Without it, a burst of parallel attempts all read
+ * the same pre-limit count and every one of them records a failure, so the
+ * five-attempt cap could be exceeded before any attempt was visible. The lock
+ * also serializes this check against a concurrent password change.
  */
 async function checkPassword(
   user: { id: string; email: string; passwordHash: string },
   password: string,
 ): Promise<"OK" | "WRONG_PASSWORD" | "LOCKED"> {
-  if (isLoginLocked(await recentFailedLogins(user.email, LOGIN_FAILURE_WINDOW_MINUTES))) {
-    return "LOCKED";
+  const email = user.email.trim().toLowerCase();
+  const since = new Date(Date.now() - LOGIN_FAILURE_WINDOW_MINUTES * 60_000);
+
+  const result = await prisma.$transaction(async (tx) => {
+    await tx.$queryRaw`SELECT id FROM "User" WHERE id = ${user.id} FOR UPDATE`;
+    const failures = await tx.loginAttempt.count({
+      where: { email, ok: false, at: { gte: since } },
+    });
+    if (isLoginLocked(failures)) return "LOCKED" as const;
+
+    const ok = await verifyPassword(user.passwordHash, password);
+    await tx.loginAttempt.create({ data: { email, ok } });
+    return ok ? ("OK" as const) : ("WRONG_PASSWORD" as const);
+  }, TX_OPTIONS);
+
+  // Retention cleanup is unrelated to the cap and stays outside the lock, so a
+  // slow delete cannot extend the serialized section.
+  if (result !== "LOCKED") {
+    const cutoff = new Date(
+      Date.now() - LOGIN_ATTEMPT_RETENTION_DAYS * 24 * 60 * 60_000,
+    );
+    await prisma.loginAttempt.deleteMany({ where: { at: { lt: cutoff } } });
   }
-  if (!(await verifyPassword(user.passwordHash, password))) {
-    await recordLoginAttempt(user.email, false);
-    return "WRONG_PASSWORD";
-  }
-  await recordLoginAttempt(user.email, true);
-  return "OK";
+
+  return result;
 }
 
 export type ReauthResult =

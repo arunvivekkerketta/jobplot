@@ -137,6 +137,44 @@ describe("password change requires re-authentication", () => {
     ).toMatchObject({ status: "UPDATED", sessionVersion: 1 });
   });
 
+  it("parallel wrong attempts cannot record more than the failure limit", async () => {
+    const userId = await makeUser();
+    const email = await emailOf(userId);
+
+    // Every attempt starts before any of them has recorded a failure. The row
+    // lock makes count+verify+insert one critical section, so only the first
+    // five can be WRONG_PASSWORD; the rest must observe the lockout.
+    const results = await Promise.all(
+      Array.from({ length: 12 }, () =>
+        changePassword({
+          userId,
+          currentPassword: "not-the-current-password",
+          newPassword: NEW_PASSWORD,
+        }),
+      ),
+    );
+
+    expect(results.filter((result) => result.status === "WRONG_PASSWORD")).toHaveLength(
+      LOGIN_FAILURE_LIMIT,
+    );
+    expect(results.filter((result) => result.status === "LOCKED")).toHaveLength(
+      12 - LOGIN_FAILURE_LIMIT,
+    );
+    expect(await prisma.loginAttempt.count({ where: { email, ok: false } })).toBe(
+      LOGIN_FAILURE_LIMIT,
+    );
+    expect(
+      await prisma.auditLog.count({
+        where: { action: "password.change.failed", actorUserId: userId },
+      }),
+    ).toBe(LOGIN_FAILURE_LIMIT);
+
+    // The real password is refused too: the burst did not leave a window open.
+    expect(
+      await changePassword({ userId, currentPassword: OLD_PASSWORD, newPassword: NEW_PASSWORD }),
+    ).toEqual({ status: "LOCKED" });
+  });
+
   it("step-up reauthentication uses the same lockout as password change", async () => {
     const userId = await makeUser();
     const email = await emailOf(userId);

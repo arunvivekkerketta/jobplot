@@ -3945,3 +3945,66 @@ $ pnpm test
  Tasks:    8 successful, 8 total
 TEST_EXIT=0
 ```
+
+## Gate 36: atomic failed re-authentication counting
+
+### GATES LEDGER
+
+| Gate # | Sub-Task Name | Observable Outcome | Expected Proof | Status |
+|---|---|---|---|---|
+| 36.1 | Serialize count, verify and record | Concurrent attempts for one account cannot all read a pre-limit count | `checkPassword` runs count + `verifyPassword` + insert in one transaction holding `SELECT ... FOR UPDATE` on the user row | [MET] |
+| 36.2 | Prove the five-attempt cap under concurrency | A burst of parallel wrong change-password attempts records exactly five failures | 12 concurrent calls return 5 `WRONG_PASSWORD` and 7 `LOCKED`; `LoginAttempt` and `password.change.failed` rows are both 5 | [MET] |
+| 36.3 | Keep existing gates green | Lint, typecheck and the full test suite pass; auth e2e still passes | Real command output below | [MET] |
+
+### Why the lock is on the user row
+
+`checkPassword` is shared by password change and step-up re-authentication. Before this
+gate each caller read `recentFailedLogins`, verified the password, then inserted its own
+failure row. Twelve parallel requests all saw fewer than five failures, so all twelve
+inserted, leaving twelve failures before any lockout could take effect.
+
+The whole sequence now runs inside `prisma.$transaction`. It begins with:
+
+```ts
+await tx.$queryRaw`SELECT id FROM "User" WHERE id = ${user.id} FOR UPDATE`;
+const failures = await tx.loginAttempt.count({ ... });
+if (isLoginLocked(failures)) return "LOCKED" as const;
+const ok = await verifyPassword(user.passwordHash, password);
+await tx.loginAttempt.create({ data: { email, ok } });
+```
+
+The row lock is released on commit. The sixth waiting attempt then sees five recorded
+failures and returns `LOCKED` without verifying. Retention cleanup runs after the
+transaction, so a global delete cannot extend the serialized section.
+
+### Real output
+
+```
+$ pnpm --filter @jobpilot/db exec vitest run test/password.test.ts
+ ✓ test/password.test.ts (9 tests) 21491ms
+   ✓ password change requires re-authentication > parallel wrong attempts cannot record more than the failure limit 2787ms
+ Test Files  1 passed (1)
+      Tests  9 passed (9)
+DB_TEST_EXIT=0
+
+$ pnpm --filter @jobpilot/web exec playwright test tests/e2e/phase12-auth-revocation.spec.ts tests/e2e/phase13-reset-revocation.spec.ts tests/e2e/phase7.spec.ts --reporter=line
+  5 passed (5.3m)
+  phase7 gate 2.5 failed once with "browserContext.newPage: Target crashed" (Chromium crash, not an assertion)
+
+$ pnpm --filter @jobpilot/web exec playwright test tests/e2e/phase7.spec.ts --grep "gate 2.5" --reporter=line
+  1 passed (44.4s)
+E2E_FOREIGN_EXIT=0
+
+$ pnpm lint
+LINT_EXIT=0
+
+$ pnpm typecheck
+ Tasks:    10 successful, 10 total
+TYPECHECK_EXIT=0
+
+$ pnpm test
+ @jobpilot/db:test   Test Files 14 passed (14), Tests 61 passed (61)
+ @jobpilot/web:test  Test Files  6 passed (6), Tests 38 passed (38)
+ Tasks:    8 successful, 8 total
+TEST_EXIT=0
+```
