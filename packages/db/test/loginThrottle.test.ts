@@ -38,6 +38,90 @@ afterAll(async () => {
   await prisma.$disconnect();
 });
 
+describe("gate 49: two tenants at sign-in, one address and one account", () => {
+  it("five wrong passwords from one address cannot lock the owner out", async () => {
+    const email = await makeUser("tenant-a");
+    const ip = "192.0.2.11";
+
+    // The attack the pair throttle exists for: a stranger who knows the address
+    // sends the whole five-attempt budget at it. Only the first three reach the
+    // password check; the pair is then refused before verifying, so the account
+    // counter stops at three and the lock is never reached.
+    const results = [];
+    for (let count = 0; count < LOGIN_FAILURE_LIMIT; count += 1) {
+      results.push(await attempt(email, ip));
+    }
+    expect(results.slice(0, LOGIN_FAILURE_IP_LIMIT).map((result) => result.status)).toEqual(
+      Array.from({ length: LOGIN_FAILURE_IP_LIMIT }, () => "WRONG_PASSWORD"),
+    );
+    expect(results.slice(LOGIN_FAILURE_IP_LIMIT).map((result) => result.status)).toEqual(
+      Array.from({ length: LOGIN_FAILURE_LIMIT - LOGIN_FAILURE_IP_LIMIT }, () => "THROTTLED"),
+    );
+
+    // Checked failures only, so the account is below its cap…
+    expect(await prisma.loginAttempt.count({ where: { email, ok: false } })).toBe(
+      LOGIN_FAILURE_IP_LIMIT,
+    );
+    await expect(attempt(email, ip, PASSWORD)).resolves.toEqual({
+      status: "THROTTLED",
+      scope: "IP",
+      retryAfterSeconds: LOGIN_FAILURE_WINDOW_MINUTES * 60,
+    });
+
+    // …and the owner signs in from anywhere else without waiting fifteen minutes.
+    expect(await attempt(email, "192.0.2.12", PASSWORD)).toMatchObject({ status: "OK" });
+  });
+
+  it("keeps the second tenant signing in from the address the first one burned", async () => {
+    const tenantA = await makeUser("tenant-a");
+    const tenantB = await makeUser("tenant-b");
+    const ip = "192.0.2.21";
+
+    for (let count = 0; count < LOGIN_FAILURE_IP_LIMIT; count += 1) {
+      expect(await attempt(tenantA, ip)).toEqual({ status: "WRONG_PASSWORD" });
+    }
+    expect(await attempt(tenantA, ip)).toEqual({
+      status: "THROTTLED",
+      scope: "IP",
+      retryAfterSeconds: LOGIN_FAILURE_WINDOW_MINUTES * 60,
+    });
+
+    // The pair dimension is keyed on (account, address), so tenant B's account and
+    // pair counters are untouched by tenant A's failures on the same address.
+    expect(await attempt(tenantB, ip, PASSWORD)).toMatchObject({ status: "OK" });
+    expect(await prisma.loginAttempt.count({ where: { email: tenantB, ok: false } })).toBe(0);
+    expect(await prisma.loginAttempt.count({ where: { email: tenantA, ok: false } })).toBe(
+      LOGIN_FAILURE_IP_LIMIT,
+    );
+
+    // A wrong password for tenant B from that address is still checked, once.
+    expect(await attempt(tenantB, ip)).toEqual({ status: "WRONG_PASSWORD" });
+  });
+
+  it("documents the shared-address trade: spraying throttles the whole address", async () => {
+    const tenantB = await makeUser("tenant-b");
+    const ip = "192.0.2.31";
+
+    // One address trying many accounts. Tenant B is on that address and did
+    // nothing, yet the address limit refuses it too: the price of a shared NAT
+    // allowance, and the reason the account cap stays the last resort rather than
+    // the first line.
+    for (let index = 0; index < LOGIN_FAILURE_IP_TOTAL_LIMIT; index += 1) {
+      expect(await attempt(`${stamp}-stranger-${index}@jobpilot.test`, ip)).toEqual({
+        status: "WRONG_PASSWORD",
+      });
+    }
+    expect(await attempt(tenantB, ip, PASSWORD)).toEqual({
+      status: "THROTTLED",
+      scope: "IP_TOTAL",
+      retryAfterSeconds: LOGIN_FAILURE_WINDOW_MINUTES * 60,
+    });
+    // Its account counter is clean, so another address lets it straight in.
+    expect(await prisma.loginAttempt.count({ where: { email: tenantB, ok: false } })).toBe(0);
+    expect(await attempt(tenantB, "192.0.2.32", PASSWORD)).toMatchObject({ status: "OK" });
+  });
+});
+
 describe("gate 47: no address means no address dimension", () => {
   it("does not let one anonymous caller throttle another account", async () => {
     // Three wrong guesses against one account from callers with no address at all:

@@ -1545,8 +1545,6 @@ export async function reauthenticate(input: {
   });
   if (!user) return { status: "UNKNOWN_USER" };
 
-  const email = user.email.trim().toLowerCase();
-  const since = new Date(Date.now() - LOGIN_FAILURE_WINDOW_MINUTES * 60_000);
   const result = await checkStepUp({
     user,
     password: input.password,

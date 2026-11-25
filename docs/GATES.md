@@ -5496,3 +5496,103 @@ E2E_EXIT=0
 - The password change now needs a session cookie to be throttled usefully. `sessionKeyFor`
   returns `"unattributed"` when the cookie is missing; `requireUserRequest` rejects such
   a request before the change runs, so that bucket stays unreachable.
+
+---
+
+## Gate 49: two tenants at sign-in, and the lock that no single source can reach
+
+### GATES LEDGER
+
+| Gate # | Sub-Task Name | Observable Outcome | Expected Proof | Status |
+|---|---|---|---|---|
+| 49.1 | Establish the current sign-in policy from the code | Per-pair and per-address dimensions, account lock last | `loginThrottleScope` (`3` pair / `10` address) then `isLoginLocked` (`5`), called by `signInWithPassword` | [MET] |
+| 49.2 | Five wrong passwords from one address do not lock the account | 3 checked, then `THROTTLED`; owner signs in from elsewhere | db test: statuses `[WRONG_PASSWORD ×3, THROTTLED ×2]`, 3 failure rows, `attempt(email, otherAddress, PASSWORD)` → `OK` | [MET] |
+| 49.3 | Two tenants share one address without interfering | Tenant B signs in `OK` after tenant A's pair is spent | db test on one address: A `THROTTLED {scope:"IP"}`, B `OK`, B's failure count `0` | [MET] |
+| 49.4 | The address-wide guard's cost is stated, not hidden | A sprayer's address throttles a neighbour on it, whose account is clean | db test: 10 spray failures → B `THROTTLED {scope:"IP_TOTAL"}`, B's counter `0`, B `OK` from another address | [MET] |
+| 49.5 | The account lock is still the last resort | Failures from many addresses still lock | existing gate 41 test, re-run green | [MET] |
+| 49.6 | No-address deployment keeps its documented trade | Header-less failures reach the account cap | existing gate 47 test, re-run green | [MET] |
+| 49.7 | The web layer passes the address into sign-in | `clientIp(request)` reaches `signInWithPassword` | `apps/web/src/auth.ts:40` inspected | [MET] |
+| 49.8 | Existing gates green | lint, typecheck, full suite, e2e | real output below | [MET] |
+
+### What the code already did, and what this gate adds
+
+The reported attack — five wrong passwords against a known email, no session — is
+already blocked at the data layer by gate 41, which this gate re-establishes by reading
+the source rather than trusting the earlier note:
+
+- `signInWithPassword` counts failures for the **(account, address) pair** and for the
+  **address**, refuses before verifying when either hits its limit, and only then checks
+  the **account** cap. The pair limit is `3`, deliberately below the account cap of `5`,
+  so one address can never spend the budget that locks an owner out.
+- The address dimension is skipped when the request carries no address (gate 47), and
+  that absence is recorded as `NULL`, not as a shared bucket.
+- `apps/web/src/auth.ts` passes `clientIp(request)` into `signInWithPassword`, so the
+  production sign-in gets the address; a deployment without a proxy header has no
+  address dimension at all, which is gate 47's documented trade.
+
+So this gate adds no production behaviour; it adds the **two-tenant evidence** that was
+missing and closes two leftovers:
+
+1. Two tenants on one address: tenant A burns its pair, tenant B signs in normally from
+   the same address, with a clean counter of its own.
+2. The address-wide guard's cost, tested rather than described: a sprayer on a shared
+   address throttles its neighbour (`IP_TOTAL`) while the neighbour's account stays
+   clean and another address lets it straight in.
+3. `reauthenticate` still computed `email` and `since` after gate 48 moved the counting
+   into `checkStepUp`; both were dead and `pnpm lint` failed on them. Removed.
+
+### Evidence
+
+```
+$ cd packages/db && pnpm exec vitest run test/loginThrottle.test.ts
+ ✓ test/loginThrottle.test.ts (11 tests) 4912ms
+   ✓ gate 49: two tenants at sign-in, one address and one account > five wrong passwords from one address cannot lock the owner out  2148ms
+   ✓ gate 41: one address cannot spend an account's failure budget > cannot exceed the per-address limit under parallel attempts  2165ms
+ Test Files  1 passed (1)
+      Tests  11 passed (11)
+```
+
+The first case asserts the exact attack end to end: attempts one to three return
+`WRONG_PASSWORD`, attempts four and five return `THROTTLED`, `loginAttempt` holds three
+failures for the email, a fourth guess from the same address is refused with
+`scope: "IP"` and `retryAfterSeconds: 900`, and the owner's correct password from
+`192.0.2.12` returns `OK` — no lock, no wait.
+
+```
+$ pnpm lint        # first run: 2 errors, below
+C:\Users\akerk\OneDrive\Desktop\jobplot\packages\db\src\index.ts
+  1548:9  error  'email' is assigned a value but never used  @typescript-eslint/no-unused-vars
+  1549:9  error  'since' is assigned a value but never used  @typescript-eslint/no-unused-vars
+
+$ pnpm lint        # after removing them
+LINT_EXIT=0
+$ pnpm typecheck
+TSC_EXIT=0
+$ pnpm test
+ @jobpilot/core:test        Tests  57 passed (57)
+ @jobpilot/render:test      Tests  25 passed (25)
+ @jobpilot/sources:test     Tests  34 passed (34)
+ @jobpilot/llm:test         Tests  58 passed (58)
+ @jobpilot/apply:test       Tests  73 passed (73)
+ @jobpilot/db:test         Test Files  20 passed (20)
+ @jobpilot/db:test              Tests  114 passed (114)
+ @jobpilot/web:test             Tests  60 passed (60)
+ @jobpilot/autopilot:test       Tests  24 passed | 1 skipped (25)
+TEST_EXIT=0
+
+$ cd apps/web && pnpm exec playwright test tests/e2e/phase3.spec.ts tests/e2e/phase9-a11y.spec.ts --reporter=line
+  11 passed (1.1m)
+E2E_EXIT=0
+```
+
+### Limits
+
+- A **distributed** attacker still locks the account: one failure each from five
+  addresses reaches the cap. That is what "last resort" means, and no throttle can tell
+  five people from one person holding five addresses. The pair limit raises the cost
+  from one address to several; it does not remove the ceiling.
+- A shared address is a shared fate: once one of its users sprays ten accounts, the
+  whole address is refused (`IP_TOTAL`) for fifteen minutes. The neighbour's account is
+  untouched, and another address lets it in immediately.
+- A deployment that sends no proxy header has no address dimension; there the account
+  cap (five guesses, fifteen minutes) is the only bound, as gate 47 states.
