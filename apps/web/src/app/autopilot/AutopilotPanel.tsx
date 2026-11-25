@@ -177,7 +177,7 @@ export default function AutopilotPanel({ initial }: { initial: AutopilotStatus }
     <div className="space-y-6">
       {initial.killSwitch && (
         <div
-          className="card flex flex-wrap items-center justify-between gap-3 border-l-4 border-red-600 text-sm"
+          className="card flex flex-wrap items-center justify-between gap-3 border-l-4 border-red-600 bg-red-50/50 text-sm"
           role="status"
           data-testid="kill-switch-banner"
         >
@@ -194,25 +194,42 @@ export default function AutopilotPanel({ initial }: { initial: AutopilotStatus }
         </div>
       )}
 
-      <div className="card grid gap-2 text-sm sm:grid-cols-4" data-testid="autopilot-state">
-        <p>
-          Mode <strong>{initial.mode}</strong>
-        </p>
-        <p>
-          Submissions <strong>{initial.allowSubmit ? "allowed" : "off"}</strong>
-        </p>
-        <p>
-          Kill switch <strong>{initial.killSwitch ? "on" : "off"}</strong>
-        </p>
-        <p>
-          Today <strong data-testid="autopilot-count">
+      <div
+        className="grid grid-cols-2 gap-3 sm:grid-cols-4"
+        data-testid="autopilot-state"
+      >
+        <div className="stat">
+          <span className="stat-label">Mode</span>
+          <strong className="stat-value text-lg">{initial.mode}</strong>
+        </div>
+        <div className="stat">
+          <span className="stat-label">Submissions</span>
+          <strong className="stat-value text-lg">
+            {initial.allowSubmit ? "allowed" : "off"}
+          </strong>
+        </div>
+        <div className="stat">
+          <span className="stat-label">Kill switch</span>
+          <strong
+            className={
+              initial.killSwitch
+                ? "stat-value text-lg text-red-700"
+                : "stat-value text-lg"
+            }
+          >
+            {initial.killSwitch ? "on" : "off"}
+          </strong>
+        </div>
+        <div className="stat">
+          <span className="stat-label">Today</span>
+          <strong className="stat-value" data-testid="autopilot-count">
             {initial.submissionsToday}/{initial.dailyCap}
           </strong>
-        </p>
+        </div>
       </div>
 
       <div className="card" data-testid="autopilot-portals">
-        <h2 className="font-semibold">Portals</h2>
+        <h2 className="card-title">Portals</h2>
         <div className="mt-3 max-w-sm">
           <label htmlFor="portal-password" className="mb-1 block text-sm font-medium">
             Current password
@@ -226,18 +243,18 @@ export default function AutopilotPanel({ initial }: { initial: AutopilotStatus }
             value={portalPassword}
             onChange={(e) => setPortalPassword(e.target.value)}
           />
-          <p className="mt-1 text-xs text-neutral-600">
+          <p className="mt-1 text-xs text-ink-soft">
             Required to unlock a portal for unattended submission.
           </p>
         </div>
         {initial.portals.length === 0 ? (
-          <p className="mt-2 text-sm text-neutral-600">No postings imported yet.</p>
+          <p className="mt-2 text-sm text-ink-soft">No postings imported yet.</p>
         ) : (
           <ul className="mt-3 space-y-2">
             {initial.portals.map((portal) => (
               <li
                 key={portal.portal}
-                className="flex flex-wrap items-center justify-between gap-2 border-t border-neutral-200 pt-2 text-sm"
+                className="flex flex-wrap items-center justify-between gap-2 border-t border-line pt-2 text-sm"
                 data-testid="portal-row"
                 data-portal={portal.portal}
                 data-unlocked={portal.unlocked ? "true" : "false"}
@@ -246,7 +263,7 @@ export default function AutopilotPanel({ initial }: { initial: AutopilotStatus }
                   <strong>{portal.portal}</strong> · {portal.open} open ·{" "}
                   {portal.submissionsToday} submitted today
                   <span
-                    className="ml-2 text-xs text-neutral-600"
+                    className="ml-2 text-xs text-ink-soft"
                     data-testid="portal-trust"
                   >
                     {portal.approved} of {portal.required} approved on Co-Pilot
@@ -254,7 +271,7 @@ export default function AutopilotPanel({ initial }: { initial: AutopilotStatus }
                 </span>
                 {portal.unlocked ? (
                   <span className="space-x-3">
-                    <span className="text-green-700">unlocked</span>
+                    <span className="text-emerald-800">unlocked</span>
                     <button
                       type="button"
                       className="underline"
@@ -268,7 +285,7 @@ export default function AutopilotPanel({ initial }: { initial: AutopilotStatus }
                 ) : portal.remaining > 0 ? (
                   // 4.2: the portal is earned, not chosen, so the control says
                   // why it is unavailable instead of only being greyed out.
-                  <span className="flex flex-wrap items-center gap-2 text-xs text-neutral-600">
+                  <span className="flex flex-wrap items-center gap-2 text-xs text-ink-soft">
                     <button
                       type="button"
                       className="btn-secondary"
@@ -314,9 +331,9 @@ export default function AutopilotPanel({ initial }: { initial: AutopilotStatus }
       </div>
 
       <div className="card space-y-3">
-        <h2 className="font-semibold">Queue</h2>
+        <h2 className="card-title">Queue</h2>
         {initial.eligible.length === 0 ? (
-          <p className="text-sm text-neutral-600" data-testid="queue-empty">
+          <p className="text-sm text-ink-soft" data-testid="queue-empty">
             Nothing is eligible right now.
           </p>
         ) : (
@@ -329,7 +346,7 @@ export default function AutopilotPanel({ initial }: { initial: AutopilotStatus }
           </ul>
         )}
         {initial.skipped.length > 0 && (
-          <div className="text-sm text-neutral-600" data-testid="queue-skipped">
+          <div className="text-sm text-ink-soft" data-testid="queue-skipped">
             <p className="font-medium">Skipped</p>
             <ul className="mt-1 space-y-1">
               {initial.skipped.map((entry) => (
@@ -362,12 +379,12 @@ export default function AutopilotPanel({ initial }: { initial: AutopilotStatus }
           </button>
         </div>
         {error && (
-          <p className="text-sm text-red-600" role="alert" data-testid="autopilot-error">
+          <p className="text-sm text-red-700" role="alert" data-testid="autopilot-error">
             {error}
           </p>
         )}
         {result && (
-          <p className="text-sm text-green-800" role="status" data-testid="autopilot-result">
+          <p className="text-sm text-emerald-800" role="status" data-testid="autopilot-result">
             {result.queued === undefined
               ? `Stopped (${result.stopReason ?? "kill switch"}).`
               : `Queued ${result.queued}, submitted ${result.submitted}, paused ${
@@ -378,27 +395,27 @@ export default function AutopilotPanel({ initial }: { initial: AutopilotStatus }
       </div>
 
       <div className="card text-sm" data-testid="autopilot-last-run">
-        <h2 className="font-semibold">Run history</h2>
+        <h2 className="card-title">Run history</h2>
         {initial.lastRun ? (
-          <p className="mt-2 text-neutral-700">
+          <p className="mt-2 text-ink-soft">
             Last run {new Date(initial.lastRun.at).toLocaleString()} — queued{" "}
             {initial.lastRun.queued}, submitted {initial.lastRun.submitted}, paused{" "}
             {initial.lastRun.paused}
             {initial.lastRun.stopReason ? `, stopped: ${initial.lastRun.stopReason}` : ""}
           </p>
         ) : (
-          <p className="mt-2 text-neutral-600">No Auto-Pilot run yet.</p>
+          <p className="mt-2 text-ink-soft">No Auto-Pilot run yet.</p>
         )}
         {initial.history.length > 0 && (
           <ul className="mt-3 space-y-2" data-testid="run-history">
             {initial.history.map((run) => (
               <li
                 key={run.at}
-                className="border-t border-neutral-200 pt-2"
+                className="border-t border-line pt-2"
                 data-testid="run-history-row"
                 data-stop={run.stopReason ?? ""}
               >
-                <span className="text-neutral-500">{new Date(run.at).toLocaleString()}</span>
+                <span className="text-ink-muted">{new Date(run.at).toLocaleString()}</span>
                 <span className="ml-2">
                   queued {run.queued}, submitted {run.submitted}, paused {run.paused}
                 </span>
@@ -408,7 +425,7 @@ export default function AutopilotPanel({ initial }: { initial: AutopilotStatus }
                   </span>
                 ) : null}
                 {run.portals.length > 0 ? (
-                  <span className="ml-2 text-neutral-500">
+                  <span className="ml-2 text-ink-muted">
                     {run.portals.join(", ")}
                   </span>
                 ) : null}

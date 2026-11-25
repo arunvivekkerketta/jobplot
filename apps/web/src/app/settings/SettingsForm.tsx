@@ -114,7 +114,7 @@ export default function SettingsForm({ initial }: { initial: SettingsData }) {
           <option value="COPILOT">COPILOT</option>
           <option value="AUTOPILOT">AUTOPILOT</option>
         </select>
-        <p className="mt-1 text-xs text-neutral-600">
+        <p className="mt-1 text-xs text-ink-soft">
           AUTOPILOT lets the worker submit qualifying applications on its schedule.
         </p>
       </div>
@@ -124,7 +124,7 @@ export default function SettingsForm({ initial }: { initial: SettingsData }) {
           <label htmlFor="allowSubmit" className="text-sm font-medium">
             allowSubmit (master submit switch)
           </label>
-          <p id="allowSubmit-help" className="text-xs text-neutral-600">
+          <p id="allowSubmit-help" className="text-xs text-ink-soft">
             Required before a portal can be unlocked for Auto-Pilot.
           </p>
         </div>
@@ -154,7 +154,7 @@ export default function SettingsForm({ initial }: { initial: SettingsData }) {
           value={dailyCap}
           onChange={(e) => setDailyCap(e.target.value)}
         />
-        <p id="dailyCap-help" className="mt-1 text-xs text-neutral-600">
+        <p id="dailyCap-help" className="mt-1 text-xs text-ink-soft">
           Between 1 and 25 submissions per day, counted from stored submissions.
         </p>
         {errors.dailyCap && (
@@ -179,7 +179,7 @@ export default function SettingsForm({ initial }: { initial: SettingsData }) {
           value={matchThreshold}
           onChange={(e) => setMatchThreshold(e.target.value)}
         />
-        <p id="matchThreshold-help" className="mt-1 text-xs text-neutral-600">
+        <p id="matchThreshold-help" className="mt-1 text-xs text-ink-soft">
           Postings below this score are never queued for Auto-Pilot.
         </p>
         {errors.matchThreshold && (
@@ -203,7 +203,7 @@ export default function SettingsForm({ initial }: { initial: SettingsData }) {
           value={currentPassword}
           onChange={(e) => setCurrentPassword(e.target.value)}
         />
-        <p id="settings-password-help" className="mt-1 text-xs text-neutral-600">
+        <p id="settings-password-help" className="mt-1 text-xs text-ink-soft">
           Required to turn allowSubmit on or switch to AUTOPILOT. Other changes
           save without it.
         </p>
@@ -214,7 +214,7 @@ export default function SettingsForm({ initial }: { initial: SettingsData }) {
           <label htmlFor="killSwitch" className="text-sm font-medium text-red-700">
             Kill switch
           </label>
-          <p id="killSwitch-help" className="text-xs text-neutral-600">
+          <p id="killSwitch-help" className="text-xs text-ink-soft">
             Stops all browser automation immediately.
           </p>
         </div>
@@ -230,12 +230,12 @@ export default function SettingsForm({ initial }: { initial: SettingsData }) {
       </div>
 
       {error && (
-        <p className="text-sm text-red-600" role="alert">
+        <p className="text-sm text-red-700" role="alert">
           {error}
         </p>
       )}
       {saved && (
-        <p className="text-sm text-green-700" role="status" aria-live="polite" data-testid="settings-saved">
+        <p className="text-sm text-emerald-800" role="status" aria-live="polite" data-testid="settings-saved">
           Saved.
         </p>
       )}

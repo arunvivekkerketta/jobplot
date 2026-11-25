@@ -1,48 +1,216 @@
 @import "tailwindcss";
 
+/* Design tokens. Every component below reads these instead of raw hex, so the
+   palette, radii, elevation and motion stay consistent across pages. */
+@theme {
+  --font-sans:
+    ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue",
+    Arial, sans-serif;
+  --font-mono:
+    ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, "Liberation Mono",
+    monospace;
+
+  --color-brand-50: #eff6ff;
+  --color-brand-100: #dbeafe;
+  --color-brand-200: #bfdbfe;
+  --color-brand-300: #93c5fd;
+  --color-brand-400: #60a5fa;
+  --color-brand-500: #3b82f6;
+  --color-brand-600: #2563eb;
+  --color-brand-700: #1d4ed8;
+  --color-brand-800: #1e40af;
+  --color-brand-900: #1e3a8a;
+  --color-brand-950: #172554;
+
+  --color-canvas: #f6f8fc;
+  --color-surface: #ffffff;
+  --color-surface-muted: #f8fafc;
+  --color-line: #e4e9f2;
+  --color-line-strong: #cbd5e1;
+  /* A control boundary has to be perceivable on its own (3:1), so inputs use a
+     darker border than cards do. */
+  --color-control-border: #64748b;
+  --color-ink: #0f172a;
+  --color-ink-soft: #475569;
+  --color-ink-muted: #64748b;
+
+  --radius-card: 0.875rem;
+  --shadow-card:
+    0 1px 2px rgb(15 23 42 / 0.04), 0 4px 12px -6px rgb(15 23 42 / 0.1);
+  --shadow-lift:
+    0 1px 2px rgb(15 23 42 / 0.05), 0 16px 32px -20px rgb(15 23 42 / 0.28);
+  --ease-soft: cubic-bezier(0.22, 1, 0.36, 1);
+}
+
 /* The app is light-only: a dark-mode declaration here would leave text on a
    light background when the OS prefers dark. */
+@layer base {
+  html {
+    -webkit-text-size-adjust: 100%;
+  }
 
-body {
-  @apply bg-neutral-50 text-neutral-900 antialiased;
+  body {
+    @apply bg-canvas text-ink antialiased;
+    font-family: var(--font-sans);
+    font-feature-settings: "cv02", "cv03", "cv04", "cv11";
+  }
+
+  ::selection {
+    background: var(--color-brand-100);
+    color: var(--color-brand-900);
+  }
+
+  /* One visible focus ring for every interactive element (A5). */
+  :focus-visible {
+    outline: 2px solid var(--color-brand-600);
+    outline-offset: 2px;
+  }
+
+  input[type="checkbox"] {
+    accent-color: var(--color-brand-600);
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    *,
+    *::before,
+    *::after {
+      animation-duration: 0.001ms !important;
+      animation-iteration-count: 1 !important;
+      transition-duration: 0.001ms !important;
+      scroll-behavior: auto !important;
+    }
+  }
 }
 
-/* One visible focus ring for every interactive element (A5). */
-:focus-visible {
-  outline: 2px solid #2563eb;
-  outline-offset: 2px;
-}
+@layer components {
+  .skip-link {
+    @apply sr-only focus:not-sr-only focus:absolute focus:left-3 focus:top-3 focus:z-50 focus:rounded-lg focus:bg-brand-600 focus:px-4 focus:py-2.5 focus:text-sm focus:font-medium focus:text-white focus:shadow-lift;
+  }
 
-.card {
-  @apply rounded-lg border border-neutral-200 bg-white p-5 shadow-sm;
-}
+  /* Page frame ------------------------------------------------------------ */
 
-.btn-primary {
-  @apply inline-flex items-center justify-center rounded-md px-4 py-2 text-sm font-medium transition-colors bg-blue-600 text-white hover:bg-blue-700 disabled:opacity-50;
-}
+  .page-header {
+    @apply flex flex-wrap items-end justify-between gap-4;
+  }
 
-.btn-secondary {
-  @apply inline-flex items-center justify-center rounded-md px-4 py-2 text-sm font-medium transition-colors border border-neutral-500 bg-white text-neutral-800 hover:bg-neutral-100 disabled:opacity-50;
-}
+  .page-title {
+    @apply text-[1.7rem] font-semibold leading-tight tracking-tight text-ink;
+  }
 
-.btn-danger {
-  @apply inline-flex items-center justify-center rounded-md px-4 py-2 text-sm font-medium transition-colors bg-red-600 text-white hover:bg-red-700 disabled:opacity-50;
-}
+  .page-lede {
+    @apply mt-1.5 max-w-2xl text-sm leading-relaxed text-ink-soft;
+  }
 
-/* neutral-500 on white is 4.7:1, so the control boundary itself is visible;
-   neutral-300 was 1.48:1, below the 3:1 that a UI boundary needs (A5). */
-.input {
-  @apply w-full rounded-md border border-neutral-500 bg-white px-3 py-2 text-sm focus:outline-2 focus:outline-offset-2 focus:outline-blue-600;
-}
+  .eyebrow {
+    @apply text-[11px] font-semibold uppercase tracking-[0.1em] text-ink-muted;
+  }
 
-.badge-green {
-  @apply inline-flex items-center rounded-full px-2 py-0.5 text-xs font-medium bg-green-100 text-green-800;
-}
+  /* Surfaces -------------------------------------------------------------- */
 
-.badge-red {
-  @apply inline-flex items-center rounded-full px-2 py-0.5 text-xs font-medium bg-red-100 text-red-800;
-}
+  .card {
+    @apply rounded-card border border-line bg-surface p-5 shadow-card;
+  }
 
-.badge-gray {
-  @apply inline-flex items-center rounded-full px-2 py-0.5 text-xs font-medium bg-neutral-100 text-neutral-700;
+  .card-title {
+    @apply text-[0.95rem] font-semibold tracking-tight text-ink;
+  }
+
+  .empty-state {
+    @apply rounded-card border border-dashed border-line-strong bg-surface-muted px-5 py-8 text-center text-sm text-ink-soft;
+  }
+
+  /* Controls -------------------------------------------------------------- */
+
+  .btn-primary {
+    @apply inline-flex min-h-11 items-center justify-center gap-2 rounded-lg bg-brand-600 px-4 py-2 text-sm font-medium text-white shadow-sm transition-all duration-150 ease-soft hover:bg-brand-700 hover:shadow-card active:translate-y-px disabled:cursor-not-allowed disabled:opacity-50 disabled:hover:bg-brand-600 disabled:active:translate-y-0;
+  }
+
+  .btn-secondary {
+    @apply inline-flex min-h-11 items-center justify-center gap-2 rounded-lg border border-control-border bg-surface px-4 py-2 text-sm font-medium text-ink transition-all duration-150 ease-soft hover:bg-surface-muted active:translate-y-px disabled:cursor-not-allowed disabled:opacity-50 disabled:active:translate-y-0;
+  }
+
+  .btn-danger {
+    @apply inline-flex min-h-11 items-center justify-center gap-2 rounded-lg bg-red-600 px-4 py-2 text-sm font-medium text-white shadow-sm transition-all duration-150 ease-soft hover:bg-red-700 active:translate-y-px disabled:cursor-not-allowed disabled:opacity-50 disabled:active:translate-y-0;
+  }
+
+  .input {
+    @apply w-full rounded-lg border border-control-border bg-surface px-3 py-2 text-sm text-ink shadow-sm transition-shadow duration-150 ease-soft placeholder:text-ink-muted focus:border-brand-600 focus:outline-2 focus:outline-offset-2 focus:outline-brand-600 disabled:bg-surface-muted disabled:text-ink-muted;
+  }
+
+  /* Badges ---------------------------------------------------------------- */
+
+  .badge-green,
+  .badge-red,
+  .badge-gray,
+  .badge-amber {
+    @apply inline-flex items-center rounded-md px-2 py-0.5 text-[11px] font-semibold uppercase tracking-wide ring-1 ring-inset;
+  }
+
+  .badge-green {
+    @apply bg-emerald-50 text-emerald-700 ring-emerald-200;
+  }
+
+  .badge-red {
+    @apply bg-red-50 text-red-700 ring-red-200;
+  }
+
+  .badge-gray {
+    @apply bg-slate-100 text-slate-700 ring-slate-200;
+  }
+
+  .badge-amber {
+    @apply bg-amber-50 text-amber-800 ring-amber-200;
+  }
+
+  /* Data ------------------------------------------------------------------ */
+
+  .stat-grid {
+    @apply grid gap-3 sm:grid-cols-2 lg:grid-cols-3;
+  }
+
+  .stat {
+    @apply rounded-xl border border-line bg-surface-muted px-4 py-3;
+  }
+
+  .stat-label {
+    @apply text-[11px] font-semibold uppercase tracking-[0.08em] text-ink-muted;
+  }
+
+  .stat-value {
+    @apply mt-1 block text-2xl font-semibold leading-none tabular-nums text-ink;
+  }
+
+  .table-scroll {
+    @apply -mx-5 overflow-x-auto px-5;
+  }
+
+  .data-table {
+    @apply w-full border-collapse text-left text-sm;
+  }
+
+  .data-table thead th {
+    @apply whitespace-nowrap border-b border-line pb-2 text-[11px] font-semibold uppercase tracking-[0.08em] text-ink-muted;
+  }
+
+  .data-table tbody tr {
+    @apply border-b border-line transition-colors duration-150 ease-soft last:border-0 hover:bg-surface-muted;
+  }
+
+  /* Navigation ------------------------------------------------------------ */
+
+  .nav-group-label {
+    @apply px-3 pb-1.5 pt-4 text-[10px] font-semibold uppercase tracking-[0.12em] text-ink-muted;
+  }
+
+  .nav-link {
+    @apply flex items-center gap-3 rounded-lg px-3 py-2 text-sm font-medium text-ink-soft transition-colors duration-150 ease-soft hover:bg-surface-muted hover:text-ink;
+  }
+
+  .nav-link[aria-current="page"] {
+    @apply bg-brand-50 text-brand-700 ring-1 ring-inset ring-brand-100;
+  }
+
+  .nav-icon {
+    @apply h-[18px] w-[18px] shrink-0;
+  }
 }

@@ -384,6 +384,7 @@ describe("gate 37: sign-in counts, verifies and records atomically", () => {
     const result = await signInWithPassword({
       email: email.toUpperCase(),
       password: OLD_PASSWORD,
+      ip: "198.51.100.10",
     });
     expect(result).toEqual({
       status: "OK",
@@ -398,11 +399,20 @@ describe("gate 37: sign-in counts, verifies and records atomically", () => {
     const email = await emailOf(userId);
 
     // Every attempt is in flight before any of them has recorded a failure.
-    // Counting, verifying and inserting share one transaction behind a
-    // per-address advisory lock, so only the first five may record a failure.
+    // Counting, verifying and inserting share one transaction behind an advisory
+    // lock, so only the first five may record a failure.
+    //
+    // Each attempt comes from a different address on purpose (gate 41): from one
+    // address the per-address throttle would refuse the fourth, and the account
+    // cap this test is about would never be reached. Twelve distinct addresses is
+    // the spread-out attack the account lock exists for.
     const results = await Promise.all(
-      Array.from({ length: 12 }, () =>
-        signInWithPassword({ email, password: "not-the-right-password" }),
+      Array.from({ length: 12 }, (_, index) =>
+        signInWithPassword({
+          email,
+          password: "not-the-right-password",
+          ip: `198.51.100.${index + 1}`,
+        }),
       ),
     );
 
@@ -417,20 +427,29 @@ describe("gate 37: sign-in counts, verifies and records atomically", () => {
     );
 
     // The burst locked the account: the real password is refused, not accepted.
-    expect(await signInWithPassword({ email, password: OLD_PASSWORD })).toEqual({
-      status: "LOCKED",
-    });
+    expect(
+      await signInWithPassword({
+        email,
+        password: OLD_PASSWORD,
+        ip: "203.0.113.50",
+      }),
+    ).toEqual({ status: "LOCKED" });
     expect(await prisma.loginAttempt.count({ where: { email, ok: true } })).toBe(0);
   });
 
   it("throttles an address with no account under the same cap", async () => {
-    // No User row exists, so there is no row to lock; the advisory lock keys on
-    // the address itself and still serializes the attempts.
+    // No User row exists, so there is no row to lock; the advisory locks key on
+    // the address itself and still serialize the attempts. Twelve distinct source
+    // addresses again, so the account cap is what is being exercised.
     const email = `${stamp}-ghost@jobpilot.test`;
 
     const results = await Promise.all(
-      Array.from({ length: 12 }, () =>
-        signInWithPassword({ email, password: "not-the-right-password" }),
+      Array.from({ length: 12 }, (_, index) =>
+        signInWithPassword({
+          email,
+          password: "not-the-right-password",
+          ip: `198.51.100.${index + 1}`,
+        }),
       ),
     );
 

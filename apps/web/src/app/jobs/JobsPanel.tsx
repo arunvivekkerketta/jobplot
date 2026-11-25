@@ -115,23 +115,23 @@ export default function JobsPanel() {
     <div className="grid gap-6 lg:grid-cols-2">
       <form className="card space-y-3" onSubmit={importJob} data-testid="job-form">
         <div>
-          <h2 className="font-semibold">Paste a posting</h2>
-          <p className="mt-1 text-sm text-neutral-600">
+          <h2 className="card-title">Paste a posting</h2>
+          <p className="mt-1 text-sm text-ink-soft">
             Paste the posting text or page HTML. It is stored as untrusted data,
             never as instructions, and deduped on its canonical URL.
           </p>
         </div>
 
         <label className="text-sm">
-          <span className="mb-1 block font-medium text-neutral-600">Title</span>
+          <span className="mb-1 block font-medium text-ink-soft">Title</span>
           <input className="input" name="title" required data-testid="job-title" />
         </label>
         <label className="text-sm">
-          <span className="mb-1 block font-medium text-neutral-600">Company</span>
+          <span className="mb-1 block font-medium text-ink-soft">Company</span>
           <input className="input" name="company" required data-testid="job-company" />
         </label>
         <label className="text-sm">
-          <span className="mb-1 block font-medium text-neutral-600">Posting URL</span>
+          <span className="mb-1 block font-medium text-ink-soft">Posting URL</span>
           <input
             className="input"
             name="url"
@@ -142,13 +142,13 @@ export default function JobsPanel() {
           />
         </label>
         <label className="text-sm">
-          <span className="mb-1 block font-medium text-neutral-600">
+          <span className="mb-1 block font-medium text-ink-soft">
             Location (optional)
           </span>
           <input className="input" name="location" data-testid="job-location" />
         </label>
         <label className="text-sm">
-          <span className="mb-1 block font-medium text-neutral-600">
+          <span className="mb-1 block font-medium text-ink-soft">
             Description
           </span>
           <textarea
@@ -168,12 +168,12 @@ export default function JobsPanel() {
         </button>
 
         {importError && (
-          <p className="text-sm text-red-600" role="alert" data-testid="import-error">
+          <p className="text-sm text-red-700" role="alert" data-testid="import-error">
             {importError}
           </p>
         )}
         {importResult && (
-          <p className="text-sm text-green-700" role="status" aria-live="polite" data-testid="import-result">
+          <p className="text-sm text-emerald-800" role="status" aria-live="polite" data-testid="import-result">
             {importResult}
           </p>
         )}
@@ -185,8 +185,8 @@ export default function JobsPanel() {
         data-testid="board-form"
       >
         <div>
-          <h2 className="font-semibold">Fetch a public board</h2>
-          <p className="mt-1 text-sm text-neutral-600">
+          <h2 className="card-title">Fetch a public board</h2>
+          <p className="mt-1 text-sm text-ink-soft">
             Reads the board&apos;s public API and imports every posting it returns.
             Greenhouse, Lever and Ashby need only the board slug; Adzuna needs
             ADZUNA_APP_ID and ADZUNA_APP_KEY.
@@ -194,7 +194,7 @@ export default function JobsPanel() {
         </div>
 
         <label className="text-sm">
-          <span className="mb-1 block font-medium text-neutral-600">Provider</span>
+          <span className="mb-1 block font-medium text-ink-soft">Provider</span>
           <select
             className="input"
             value={provider}
@@ -209,7 +209,7 @@ export default function JobsPanel() {
           </select>
         </label>
         <label className="text-sm">
-          <span className="mb-1 block font-medium text-neutral-600">
+          <span className="mb-1 block font-medium text-ink-soft">
             Board slug or search query
           </span>
           <input
@@ -221,7 +221,7 @@ export default function JobsPanel() {
           />
         </label>
         <label className="text-sm">
-          <span className="mb-1 block font-medium text-neutral-600">
+          <span className="mb-1 block font-medium text-ink-soft">
             Company name (optional)
           </span>
           <input className="input" name="company" data-testid="board-company" />
@@ -237,12 +237,12 @@ export default function JobsPanel() {
         </button>
 
         {fetchError && (
-          <p className="text-sm text-red-600" role="alert" data-testid="fetch-error">
+          <p className="text-sm text-red-700" role="alert" data-testid="fetch-error">
             {fetchError}
           </p>
         )}
         {fetchResult && (
-          <p className="text-sm text-green-700" role="status" aria-live="polite" data-testid="fetch-result">
+          <p className="text-sm text-emerald-800" role="status" aria-live="polite" data-testid="fetch-result">
             {fetchResult}
           </p>
         )}

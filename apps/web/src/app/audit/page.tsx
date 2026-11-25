@@ -31,11 +31,19 @@ export default async function AuditPage({
   const actors = ["SYSTEM", "USER", "LLM", "BROWSER"];
 
   return (
-    <div className="space-y-4">
-      <h1 className="text-xl font-semibold">Audit log</h1>
-      <form className="flex flex-wrap items-end gap-3" method="get">
+    <div className="space-y-6">
+      <div>
+        <p className="eyebrow">Account</p>
+        <h1 className="page-title mt-1">Audit log</h1>
+        <p className="page-lede">
+          Append-only and hash-chained: every automated and manual action on your
+          account, newest first.
+        </p>
+      </div>
+
+      <form className="card flex flex-wrap items-end gap-3" method="get">
         <div>
-          <label htmlFor="actor" className="mb-1 block text-xs font-medium text-neutral-500">
+          <label htmlFor="actor" className="mb-1 block text-xs font-medium text-ink-muted">
             Actor
           </label>
           <select id="actor" name="actor" defaultValue={actor ?? ""} className="input w-40">
@@ -46,7 +54,7 @@ export default async function AuditPage({
           </select>
         </div>
         <div>
-          <label htmlFor="action" className="mb-1 block text-xs font-medium text-neutral-500">
+          <label htmlFor="action" className="mb-1 block text-xs font-medium text-ink-muted">
             Action contains
           </label>
           <input id="action" name="action" defaultValue={action ?? ""} className="input w-56" />
@@ -54,21 +62,22 @@ export default async function AuditPage({
         <button type="submit" className="btn-secondary">Filter</button>
       </form>
 
-      <div className="card overflow-x-auto" data-testid="audit-table">
-        <table className="w-full text-left text-sm">
+      <div className="card" data-testid="audit-table">
+        <div className="table-scroll">
+        <table className="data-table">
           <thead>
-            <tr className="border-b text-xs uppercase text-neutral-500">
+            <tr>
               <th scope="col" className="py-2 pr-4">At</th>
               <th scope="col" className="py-2 pr-4">Actor</th>
               <th scope="col" className="py-2 pr-4">Action</th>
               <th scope="col" className="py-2 pr-4">Entity</th>
-              <th scope="col" className="py-2">Payload</th>
+              <th scope="col" className="py-2 pr-4">Payload</th>
             </tr>
           </thead>
           <tbody>
             {rows.map((row) => (
-              <tr key={row.id} className="border-b border-neutral-100">
-                <td className="py-2 pr-4 whitespace-nowrap text-xs text-neutral-500">
+              <tr key={row.id}>
+                <td className="py-2 pr-4 whitespace-nowrap text-xs text-ink-muted">
                   <span title={exactTime(row.at)}>{relativeTime(row.at)}</span>
                 </td>
                 <td className="py-2 pr-4">
@@ -81,20 +90,28 @@ export default async function AuditPage({
                   {row.entityType}
                   {row.entityId ? `#${row.entityId.slice(0, 8)}` : ""}
                 </td>
-                <td className="py-2 font-mono text-xs text-neutral-600">
-                  {JSON.stringify(row.payload).slice(0, 120)}
+                <td className="py-2 font-mono text-xs text-ink-soft">
+                  {/* One truncated line keeps the table inside the card; the full
+                      payload is still available on hover. */}
+                  <span
+                    className="block max-w-[18rem] truncate"
+                    title={JSON.stringify(row.payload)}
+                  >
+                    {JSON.stringify(row.payload).slice(0, 120)}
+                  </span>
                 </td>
               </tr>
             ))}
             {rows.length === 0 && (
               <tr>
-                <td colSpan={5} className="py-6 text-center text-neutral-500">
+                <td colSpan={5} className="py-6 text-center text-ink-muted">
                   No audit rows match the filters.
                 </td>
               </tr>
             )}
           </tbody>
         </table>
+        </div>
       </div>
     </div>
   );

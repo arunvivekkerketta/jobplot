@@ -85,14 +85,15 @@ export default function AnswersPanel({
   return (
     <div className="grid gap-6 lg:grid-cols-2">
       <form id="answer-form" className="card space-y-3" onSubmit={save} data-testid="answer-form">
+        <h2 className="card-title">Add an answer</h2>
         {prefill?.key && (
-          <p className="text-sm text-neutral-700" data-testid="answer-prefill">
+          <p className="text-sm text-ink-soft" data-testid="answer-prefill">
             Adding <span className="font-medium">{prefill.key}</span>, because a run stopped on
             it.
           </p>
         )}
         <label className="text-sm">
-          <span className="mb-1 block font-medium text-neutral-600">Key</span>
+          <span className="mb-1 block font-medium text-ink-soft">Key</span>
           <input
             name="key"
             required
@@ -103,7 +104,7 @@ export default function AnswersPanel({
           />
         </label>
         <label className="text-sm">
-          <span className="mb-1 block font-medium text-neutral-600">Answer</span>
+          <span className="mb-1 block font-medium text-ink-soft">Answer</span>
           <textarea
             name="answer"
             required
@@ -112,7 +113,7 @@ export default function AnswersPanel({
           />
         </label>
         <label className="text-sm">
-          <span className="mb-1 block font-medium text-neutral-600">
+          <span className="mb-1 block font-medium text-ink-soft">
             Question pattern (optional, regex)
           </span>
           <input
@@ -131,29 +132,30 @@ export default function AnswersPanel({
           {busy ? "Saving…" : "Save answer"}
         </button>
         {error && (
-          <p className="text-sm text-red-600" role="alert" data-testid="answers-error">
+          <p className="text-sm text-red-700" role="alert" data-testid="answers-error">
             {error}
           </p>
         )}
         {saved && (
-          <p className="text-sm text-green-700" role="status" aria-live="polite" data-testid="answers-saved">
+          <p className="text-sm text-emerald-800" role="status" aria-live="polite" data-testid="answers-saved">
             Saved “{saved}”.
           </p>
         )}
       </form>
 
       <div className="card" data-testid="answers-table">
-        <h2 className="font-semibold">Saved answers</h2>
+        <h2 className="card-title">Saved answers</h2>
         {initial.length === 0 ? (
-          <p className="mt-2 text-sm text-neutral-600" data-testid="answers-empty">
-            No answers yet.
+          <p className="empty-state mt-3" data-testid="answers-empty">
+            No answers yet. Anything you add here is the only thing Auto-Pilot may
+            use for that question.
           </p>
         ) : (
           <ul className="mt-3 space-y-3">
             {initial.map((entry) => (
               <li
                 key={entry.id}
-                className="border-t border-neutral-200 pt-3 text-sm"
+                className="border-t border-line pt-3 text-sm first:border-0 first:pt-0"
                 data-testid="answer-row"
                 data-key={entry.key}
               >
@@ -173,7 +175,7 @@ export default function AnswersPanel({
                     </button>
                   </span>
                 </div>
-                <p className="mt-1 text-neutral-700" data-testid="answer-text">
+                <p className="mt-1 text-ink-soft" data-testid="answer-text">
                   {entry.sensitive && !revealed.includes(entry.id) ? "••••••" : entry.answer}
                 </p>
                 {entry.sensitive && (
@@ -187,7 +189,7 @@ export default function AnswersPanel({
                   </button>
                 )}
                 {entry.questionPattern && (
-                  <p className="mt-1 text-xs text-neutral-500">
+                  <p className="mt-1 text-xs text-ink-muted">
                     pattern: {entry.questionPattern}
                   </p>
                 )}

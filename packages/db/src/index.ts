@@ -10,11 +10,13 @@ import {
   decrypt,
   encrypt,
   isLoginLocked,
+  loginThrottleScope,
   sessionExpiryFrom,
   sessionState,
   shouldTouchSession,
   stepUpThrottleScope,
   type JsonResumeProfile,
+  type LoginThrottleScope,
   type SessionState,
   type StepUpThrottleScope,
 } from "@jobpilot/core";
@@ -1007,9 +1009,15 @@ export async function upsertAnswer(
  * cased sign-in counts against the same account, and rows older than the
  * retention window are removed on the way through.
  */
-export async function recordLoginAttempt(email: string, ok: boolean): Promise<void> {
+export async function recordLoginAttempt(
+  email: string,
+  ok: boolean,
+  ip?: string | null,
+): Promise<void> {
   const normalized = email.trim().toLowerCase();
-  await prisma.loginAttempt.create({ data: { email: normalized, ok } });
+  await prisma.loginAttempt.create({
+    data: { email: normalized, ip: ip?.slice(0, 64) ?? null, ok },
+  });
   const cutoff = new Date(Date.now() - LOGIN_ATTEMPT_RETENTION_DAYS * 24 * 60 * 60_000);
   await prisma.loginAttempt.deleteMany({ where: { at: { lt: cutoff } } });
 }
@@ -1209,52 +1217,90 @@ export type SignInResult =
       user: { id: string; email: string; sessionVersion: number };
     }
   | { status: "WRONG_PASSWORD" }
+  | { status: "THROTTLED"; scope: LoginThrottleScope; retryAfterSeconds: number }
   | { status: "LOCKED" };
 
 /**
- * Hashed once per process and compared against when the address has no account,
- * so an unknown address costs the same argon2 work as a real one (M7).
+ * A hash of a password nobody knows, compared against when the address has no
+ * account so an unknown address costs the same argon2 work as a real one (M7).
+ *
+ * Built on the first such sign-in rather than at import: hashing eagerly meant
+ * every process that merely imports this package — the worker, the seed script,
+ * the test runners — paid for an argon2 hash it never used. The promise is kept
+ * so a burst of unknown-address attempts hashes once, and a module-level
+ * assignment cannot be observed half-built.
  */
-const DUMMY_PASSWORD_HASH = hashPassword("dummy-password-that-is-never-valid");
+let dummyPasswordHash: Promise<string> | null = null;
+
+function getDummyPasswordHash(): Promise<string> {
+  dummyPasswordHash ??= hashPassword("dummy-password-that-is-never-valid");
+  return dummyPasswordHash;
+}
 
 /**
  * The one sign-in password check (gate 37). Counting, verifying and recording
- * happen inside a single transaction that first takes a per-address advisory
- * lock, so parallel attempts for the same address are serialized: the sixth
- * waiter sees the five recorded failures and is refused instead of adding a
- * sixth.
+ * happen inside a single transaction that takes an advisory lock per address and
+ * then one per account, so parallel attempts on either dimension are serialized:
+ * the sixth waiter sees the five recorded failures and is refused instead of
+ * adding a sixth.
  *
- * The lock is an advisory one rather than the `FOR UPDATE` row lock that
- * `checkPassword` uses for step-up, because an address with no account has no
- * row to lock and those attempts have to be counted under the same cap. It is
- * released at commit, and the retention delete stays outside the transaction so
- * a global cleanup cannot extend the serialized section.
+ * The locks are advisory rather than the `FOR UPDATE` row lock that
+ * `checkPassword` uses for step-up, because an address with no account has no row
+ * to lock and those attempts have to be counted too. They are taken in one fixed
+ * order — address, then account — so two sign-ins can never wait on each other in
+ * opposite order. The retention delete stays outside the transaction so a global
+ * cleanup cannot extend the serialized section.
+ *
+ * Since gate 41 the same transaction also counts the attempt per (account,
+ * address) pair and per address, and refuses an address that has already spent its
+ * allowance before the account counter is consulted. An attempt refused that way
+ * is never verified and never recorded, so it cannot consume the account's five
+ * failures — which is what stops one address from locking a real user out.
  */
 export async function signInWithPassword(input: {
   email: string;
   password: string;
+  /** The address the request came from; "unknown" when no proxy header is present. */
+  ip: string;
 }): Promise<SignInResult> {
   const email = input.email.trim().toLowerCase();
+  const ip = input.ip.slice(0, 64);
   const user = await prisma.user.findUnique({
     where: { email },
     select: { id: true, email: true, passwordHash: true, sessionVersion: true },
   });
-  const hash = user?.passwordHash ?? (await DUMMY_PASSWORD_HASH);
+  const hash = user?.passwordHash ?? (await getDummyPasswordHash());
   const since = new Date(Date.now() - LOGIN_FAILURE_WINDOW_MINUTES * 60_000);
 
   const result = await prisma.$transaction(async (tx): Promise<SignInResult> => {
-    // `pg_advisory_xact_lock` returns void, so this is an execute (row count)
-    // rather than a query: `$queryRaw` cannot deserialize a void column.
-    await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${email}))`;
+    // `pg_advisory_xact_lock` returns void, so these are executes (row count)
+    // rather than queries: `$queryRaw` cannot deserialize a void column.
+    await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`login-ip:${ip}`}))`;
+    await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`login:${email}`}))`;
+
+    const pairFailures = await tx.loginAttempt.count({
+      where: { email, ip, ok: false, at: { gte: since } },
+    });
+    const ipFailures = await tx.loginAttempt.count({
+      where: { ip, ok: false, at: { gte: since } },
+    });
+    const scope = loginThrottleScope({ pairFailures, ipFailures });
+    // Refuse before verifying, so a throttled address is not an oracle either.
+    if (scope) {
+      return {
+        status: "THROTTLED",
+        scope,
+        retryAfterSeconds: LOGIN_FAILURE_WINDOW_MINUTES * 60,
+      };
+    }
 
     const failures = await tx.loginAttempt.count({
       where: { email, ok: false, at: { gte: since } },
     });
-    // Refuse before verifying, so a locked address cannot be used as an oracle.
     if (isLoginLocked(failures)) return { status: "LOCKED" };
 
     const ok = await verifyPassword(hash, input.password);
-    await tx.loginAttempt.create({ data: { email, ok } });
+    await tx.loginAttempt.create({ data: { email, ip, ok } });
 
     if (!ok || !user) return { status: "WRONG_PASSWORD" };
     return {
@@ -1263,7 +1309,7 @@ export async function signInWithPassword(input: {
     };
   }, TX_OPTIONS);
 
-  if (result.status !== "LOCKED") {
+  if (result.status !== "LOCKED" && result.status !== "THROTTLED") {
     const cutoff = new Date(
       Date.now() - LOGIN_ATTEMPT_RETENTION_DAYS * 24 * 60 * 60_000,
     );

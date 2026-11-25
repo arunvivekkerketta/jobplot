@@ -77,7 +77,7 @@ export default function ImportForm() {
             onChange={onFile}
             className="block text-sm"
           />
-          {fileName && <p className="mt-1 text-xs text-neutral-500">Loaded {fileName}</p>}
+          {fileName && <p className="mt-1 text-xs text-ink-muted">Loaded {fileName}</p>}
         </div>
         <div>
           <label htmlFor="json" className="mb-1 block text-sm font-medium">
@@ -99,18 +99,18 @@ export default function ImportForm() {
       </div>
 
       {error && (
-        <div className="card border-red-300 bg-red-50" data-testid="import-error">
+        <div className="card border-red-200 bg-red-50" data-testid="import-error">
           <p className="font-medium text-red-700">{error}</p>
         </div>
       )}
       {message && (
-        <div className="card border-green-300 bg-green-50" data-testid="import-success">
-          <p className="font-medium text-green-700">{message}</p>
+        <div className="card border-emerald-200 bg-emerald-50" data-testid="import-success">
+          <p className="font-medium text-emerald-800">{message}</p>
         </div>
       )}
       {issues.length > 0 && (
-        <div className="card" data-testid="zod-issues">
-          <h2 className="font-medium text-red-700">Validation errors</h2>
+        <div className="card border-red-200" data-testid="zod-issues">
+          <h2 className="card-title text-red-700">Validation errors</h2>
           <ul className="mt-2 list-disc space-y-1 pl-5 text-sm text-red-700">
             {issues.map((issue, i) => (
               <li key={i} data-testid="zod-issue">

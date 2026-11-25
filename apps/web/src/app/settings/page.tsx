@@ -1,6 +1,7 @@
 import { prisma } from "@jobpilot/db";
 import { requireUser } from "@/lib/session";
 import SettingsForm from "./SettingsForm";
+import ChangePasswordForm from "./ChangePasswordForm";
 import SessionsPanel from "./SessionsPanel";
 
 export const metadata = { title: "Settings" };
@@ -16,12 +17,15 @@ export default async function SettingsPage() {
   });
 
   return (
-    <div className="space-y-4">
-      <h1 className="text-xl font-semibold">Settings</h1>
-      <p className="text-sm text-neutral-600">
-        Defaults from the seed: mode COPILOT, daily cap 10, match threshold 75,
-        kill switch off, submissions off.
-      </p>
+    <div className="space-y-6">
+      <div>
+        <p className="eyebrow">Account</p>
+        <h1 className="page-title mt-1">Settings</h1>
+        <p className="page-lede">
+          Defaults from the seed: mode COPILOT, daily cap 10, match threshold 75,
+          kill switch off, submissions off.
+        </p>
+      </div>
       <SettingsForm
         initial={{
           mode: settings.mode,
@@ -31,6 +35,7 @@ export default async function SettingsPage() {
           allowSubmit: settings.allowSubmit,
         }}
       />
+      <ChangePasswordForm />
       <SessionsPanel />
     </div>
   );

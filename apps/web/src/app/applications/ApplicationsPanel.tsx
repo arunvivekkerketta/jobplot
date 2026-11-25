@@ -73,29 +73,31 @@ export default function ApplicationsPanel({
       </form>
 
       {applications.length === 0 ? (
-        <p className="text-sm text-neutral-600" data-testid="applications-empty">
-          No applications yet. Tailor a resume and apply, or let Auto-Pilot submit one.
+        <p className="empty-state" data-testid="applications-empty">
+          No applications yet. Tailor a resume and apply, or let Auto-Pilot submit
+          one.
         </p>
       ) : (
-        <table className="w-full text-sm" data-testid="applications-table">
+        <div className="table-scroll">
+        <table className="data-table" data-testid="applications-table">
           <thead>
-            <tr className="text-left text-neutral-600">
-              <th scope="col" className="pb-2 font-medium">
+            <tr>
+              <th scope="col" className="pb-2 pr-4">
                 Role
               </th>
-              <th scope="col" className="pb-2 font-medium">
+              <th scope="col" className="pb-2 pr-4">
                 Status
               </th>
-              <th scope="col" className="pb-2 font-medium">
+              <th scope="col" className="pb-2 pr-4">
                 Mode
               </th>
-              <th scope="col" className="pb-2 font-medium">
+              <th scope="col" className="pb-2 pr-4">
                 Portal
               </th>
-              <th scope="col" className="pb-2 font-medium">
+              <th scope="col" className="pb-2 pr-4">
                 Submitted
               </th>
-              <th scope="col" className="pb-2 font-medium">
+              <th scope="col" className="pb-2">
                 <span className="sr-only">Actions</span>
               </th>
             </tr>
@@ -104,13 +106,13 @@ export default function ApplicationsPanel({
             {applications.map((application) => (
               <tr
                 key={application.id}
-                className="border-t border-neutral-200 align-top"
+                className="align-top"
                 data-testid="application-row"
                 data-status={application.status}
               >
                 <td className="py-3 pr-4">
                   <div className="font-medium">{application.job.title}</div>
-                  <div className="text-xs text-neutral-600">{application.job.company}</div>
+                  <div className="text-xs text-ink-soft">{application.job.company}</div>
                   {application.status === "PAUSED_NEEDS_HUMAN" && application.notes && (
                     <p className="mt-1 text-xs text-red-700" data-testid="application-reason">
                       Waiting on you: {application.notes.replaceAll("_", " ").toLowerCase()}
@@ -129,7 +131,7 @@ export default function ApplicationsPanel({
                       <summary className="cursor-pointer">
                         {application.actions.length} action(s)
                       </summary>
-                      <ul className="mt-1 space-y-1 text-neutral-700">
+                      <ul className="mt-1 space-y-1 text-ink-soft">
                         {application.actions.map((action, index) => (
                           <li key={`${application.id}-${index}`}>
                             <strong>{action.type}</strong>{" "}
@@ -146,9 +148,9 @@ export default function ApplicationsPanel({
                     {application.status.replaceAll("_", " ")}
                   </span>
                 </td>
-                <td className="py-3 pr-4 text-neutral-700">{application.mode}</td>
-                <td className="py-3 pr-4 text-neutral-700">{application.portal}</td>
-                <td className="py-3 pr-4 text-neutral-700">
+                <td className="py-3 pr-4 text-ink-soft">{application.mode}</td>
+                <td className="py-3 pr-4 text-ink-soft">{application.portal}</td>
+                <td className="py-3 pr-4 text-ink-soft">
                   {application.submittedAt ? (
                     <span title={new Date(application.submittedAt).toLocaleString()}>
                       {new Date(application.submittedAt).toLocaleDateString()}
@@ -157,21 +159,31 @@ export default function ApplicationsPanel({
                     "–"
                   )}
                 </td>
-                <td className="space-y-2 py-3">
-                  <a href={application.job.url} className="text-blue-700 underline" rel="noreferrer">
-                    Posting
-                  </a>
-                  {/* 4.2: the user's own approval is what earns a portal, so the
-                      one place it can be given is the row that is waiting. */}
-                  {application.mode === "COPILOT" &&
-                    ["QUEUED", "PAUSED_NEEDS_HUMAN", "BLOCKED"].includes(
-                      application.status,
-                    ) && <ApproveButton applicationId={application.id} />}
+                <td className="py-3">
+                  {/* A flex column, not `space-y-2`: the link and the button are
+                      inline-level, so margin-based spacing would leave them on
+                      one line and the button would cover the link. */}
+                  <div className="flex flex-col items-start gap-2">
+                    <a
+                      href={application.job.url}
+                      className="font-medium text-blue-700 hover:underline"
+                      rel="noreferrer"
+                    >
+                      Posting
+                    </a>
+                    {/* 4.2: the user's own approval is what earns a portal, so
+                        the one place it can be given is the row that is waiting. */}
+                    {application.mode === "COPILOT" &&
+                      ["QUEUED", "PAUSED_NEEDS_HUMAN", "BLOCKED"].includes(
+                        application.status,
+                      ) && <ApproveButton applicationId={application.id} />}
+                  </div>
                 </td>
               </tr>
             ))}
           </tbody>
         </table>
+        </div>
       )}
     </div>
   );

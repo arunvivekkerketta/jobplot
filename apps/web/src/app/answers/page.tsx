@@ -34,18 +34,21 @@ export default async function AnswersPage({
 
   return (
     <div className="space-y-6" data-testid="answers-page">
-      <div>
-        <h1 className="text-xl font-semibold">Answer Bank</h1>
-        <p className="mt-1 text-sm text-neutral-600">
-          Sensitive questions — salary, work authorization, disability, criminal
-          history and demographics — are only ever answered from here. Anything
-          missing stays with you rather than being guessed.
-        </p>
+      <div className="page-header">
+        <div>
+          <p className="eyebrow">Prepare</p>
+          <h1 className="page-title mt-1">Answer Bank</h1>
+          <p className="page-lede">
+            Sensitive questions — salary, work authorization, disability, criminal
+            history and demographics — are only ever answered from here. Anything
+            missing stays with you rather than being guessed.
+          </p>
+        </div>
       </div>
 
       <section className="card" data-testid="coverage-report">
-        <h2 className="font-semibold">What stopped Auto-Pilot</h2>
-        <p className="mt-1 text-sm text-neutral-600" data-testid="coverage-summary">
+        <h2 className="card-title">What stopped Auto-Pilot</h2>
+        <p className="mt-1 text-sm text-ink-soft" data-testid="coverage-summary">
           {coverageSummary(coverage)} Last {COVERAGE_WINDOW_DAYS} days, from the
           audited stop notifications.
         </p>
@@ -55,17 +58,17 @@ export default async function AnswersPage({
             {coverage.groups.map((group) => (
               <li
                 key={group.code}
-                className="border-t border-neutral-200 pt-2 text-sm"
+                className="border-t border-line pt-2 text-sm"
                 data-testid="coverage-group"
                 data-code={group.code}
               >
                 <div className="flex items-center justify-between gap-2">
                   <span className="font-medium">{group.code}</span>
-                  <span className="text-neutral-600" data-testid="coverage-count">
+                  <span className="text-ink-soft" data-testid="coverage-count">
                     {group.count}×
                   </span>
                 </div>
-                <p className="mt-1 text-neutral-700">
+                <p className="mt-1 text-ink-soft">
                   {group.note}{" "}
                   {group.href && (
                     <Link className="text-blue-700 underline" href={group.href}>
@@ -80,12 +83,12 @@ export default async function AnswersPage({
 
         {coverage.suggestions.length > 0 && (
           <div className="mt-4" data-testid="coverage-suggestions">
-            <h3 className="text-sm font-medium">Answers that would have prevented these</h3>
+            <h3 className="card-title">Answers that would have prevented these</h3>
             <ul className="mt-2 space-y-2">
               {coverage.suggestions.map((suggestion) => (
                 <li
                   key={suggestion.key}
-                  className="border-t border-neutral-200 pt-2 text-sm"
+                  className="border-t border-line pt-2 text-sm"
                   data-testid="coverage-suggestion"
                   data-key={suggestion.key}
                 >
@@ -93,9 +96,9 @@ export default async function AnswersPage({
                     <span className="font-medium" data-testid="coverage-suggestion-key">
                       {suggestion.key}
                     </span>
-                    <span className="text-neutral-600">{suggestion.count}×</span>
+                    <span className="text-ink-soft">{suggestion.count}×</span>
                   </div>
-                  <p className="mt-1 text-xs text-neutral-500">
+                  <p className="mt-1 text-xs text-ink-muted">
                     pattern: <code>{suggestion.questionPattern}</code>
                   </p>
                   <Link

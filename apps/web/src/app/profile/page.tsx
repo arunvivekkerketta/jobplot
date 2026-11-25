@@ -18,14 +18,17 @@ export default async function ProfilePage() {
 
   if (!profile) {
     return (
-      <div className="card" data-testid="profile-empty">
-        <h1 className="text-xl font-semibold">Master profile</h1>
-        <p className="mt-2 text-sm text-neutral-600">
-          No profile yet. Import your JSON Resume to build the Fact Index.
-        </p>
-        <Link href="/profile/import" className="btn-primary mt-4">
-          Import JSON Resume
-        </Link>
+      <div className="mx-auto max-w-lg" data-testid="profile-empty">
+        <div className="card space-y-4 p-8 text-center">
+          <p className="eyebrow">Getting started</p>
+          <h1 className="text-2xl font-semibold tracking-tight">Master profile</h1>
+          <p className="text-sm leading-relaxed text-ink-soft">
+            No profile yet. Import your JSON Resume to build the Fact Index.
+          </p>
+          <Link href="/profile/import" className="btn-primary">
+            Import JSON Resume
+          </Link>
+        </div>
       </div>
     );
   }
@@ -36,55 +39,80 @@ export default async function ProfilePage() {
     <div className="grid grid-cols-1 gap-6 lg:grid-cols-3">
       <div className="space-y-6 lg:col-span-2">
         <div className="card" data-testid="profile-card">
-          <div className="flex items-center justify-between">
-            <h1 className="text-xl font-semibold">Master profile</h1>
+          <div className="flex flex-wrap items-start justify-between gap-3">
+            <div>
+              <p className="eyebrow">Profile</p>
+              <h1 className="mt-1 text-2xl font-semibold tracking-tight">
+                Master profile
+              </h1>
+            </div>
             <Link href="/profile/import" className="btn-secondary">
               Re-import / edit JSON
             </Link>
           </div>
-          <dl className="mt-4 grid grid-cols-2 gap-4 text-sm">
-            <div>
-              <dt className="font-medium text-neutral-500">Name</dt>
-              <dd data-testid="profile-name">{String((profile.jsonResume as { basics?: { name?: string } }).basics?.name ?? "")}</dd>
+
+          <dl className="mt-5 grid grid-cols-2 gap-3 text-sm">
+            <div className="rounded-xl border border-line bg-surface-muted px-4 py-3">
+              <dt className="stat-label">Name</dt>
+              <dd className="mt-1 font-medium" data-testid="profile-name">
+                {String(
+                  (profile.jsonResume as { basics?: { name?: string } }).basics
+                    ?.name ?? "",
+                )}
+              </dd>
             </div>
-            <div>
-              <dt className="font-medium text-neutral-500">Version</dt>
-              <dd data-testid="profile-version">{profile.version}</dd>
+            <div className="rounded-xl border border-line bg-surface-muted px-4 py-3">
+              <dt className="stat-label">Version</dt>
+              <dd className="mt-1 font-medium" data-testid="profile-version">
+                {profile.version}
+              </dd>
             </div>
           </dl>
         </div>
 
         <div className="card">
-          <h2 className="font-semibold">Fact Index</h2>
-          <p className="mt-1 text-sm text-neutral-600">
-            {summary.totalFacts} facts indexed
-            {factCount !== summary.totalFacts
-              ? ` (table holds ${factCount})`
-              : ""}
-            . Every generated claim must trace back to these.
-          </p>
+          <div className="flex flex-wrap items-end justify-between gap-4">
+            <div>
+              <h2 className="card-title">Fact Index</h2>
+              <p className="mt-1 max-w-md text-sm leading-relaxed text-ink-soft">
+                Every generated claim must trace back to these facts.
+              </p>
+            </div>
+            <div className="text-right">
+              <span className="stat-value">{summary.totalFacts}</span>
+              <span className="stat-label">facts indexed</span>
+            </div>
+          </div>
+          {factCount !== summary.totalFacts && (
+            <p className="mt-3 rounded-lg bg-amber-50 px-3 py-2 text-xs text-amber-900 ring-1 ring-inset ring-amber-200">
+              The fact table holds {factCount} rows for this profile. Re-import to
+              bring the index back in step.
+            </p>
+          )}
         </div>
       </div>
 
       <aside className="space-y-6">
         <div className="card" data-testid="fact-summary">
-          <h2 className="font-semibold">Facts by kind</h2>
-          <ul className="mt-3 space-y-1 text-sm">
+          <h2 className="card-title">Facts by kind</h2>
+          <ul className="mt-3 space-y-1.5 text-sm">
             {Object.entries(summary.countsByKind).map(([kind, count]) => (
-              <li key={kind} className="flex justify-between">
-                <span className="text-neutral-600">{kind}</span>
-                <span className="font-medium">{count}</span>
+              <li key={kind} className="flex justify-between gap-3">
+                <span className="text-ink-soft">{kind}</span>
+                <span className="font-medium tabular-nums">{count}</span>
               </li>
             ))}
           </ul>
         </div>
         <div className="card" data-testid="skill-years">
-          <h2 className="font-semibold">Years of experience — top skills</h2>
-          <ul className="mt-3 space-y-1 text-sm">
+          <h2 className="card-title">Years of experience — top skills</h2>
+          <ul className="mt-3 space-y-1.5 text-sm">
             {summary.topSkills.map((s) => (
-              <li key={s.skill} className="flex justify-between">
-                <span className="text-neutral-600">{s.skill}</span>
-                <span className="font-medium">{s.years.toFixed(1)} yr</span>
+              <li key={s.skill} className="flex justify-between gap-3">
+                <span className="text-ink-soft">{s.skill}</span>
+                <span className="font-medium tabular-nums">
+                  {s.years.toFixed(1)} yr
+                </span>
               </li>
             ))}
           </ul>

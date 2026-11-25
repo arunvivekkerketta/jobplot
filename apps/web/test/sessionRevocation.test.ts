@@ -208,6 +208,8 @@ describe("sign-in is one atomic check (gate 37)", () => {
     expect(state.signInWithPassword).toHaveBeenCalledWith({
       email: "owner@jobpilot.test",
       password: "correct-password",
+      // Gate 41: the request's address reaches the throttle.
+      ip: "203.0.113.5",
     });
     // The device list needs the address and the browser the sign-in came from.
     expect(state.createSession).toHaveBeenCalledWith({

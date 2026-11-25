@@ -79,7 +79,7 @@ export default function TailorPanel({
     <div className="space-y-6">
       <div className="card space-y-3">
         <label className="text-sm">
-          <span className="mb-1 block font-medium text-neutral-600">Posting</span>
+          <span className="mb-1 block font-medium text-ink-soft">Posting</span>
           <select
             className="input"
             value={jobId}
@@ -103,12 +103,12 @@ export default function TailorPanel({
           {busy ? "Tailoring…" : "Tailor for this job"}
         </button>
         {error && (
-          <p className="text-sm text-red-600" role="alert" data-testid="tailor-error">
+          <p className="text-sm text-red-700" role="alert" data-testid="tailor-error">
             {error}
           </p>
         )}
         {result && (
-          <div className="text-sm text-green-800" role="status" aria-live="polite" data-testid="tailor-result">
+          <div className="text-sm text-emerald-800" role="status" aria-live="polite" data-testid="tailor-result">
             <p>
               Tailored with {result.validation?.checkedClaims ?? 0} claims checked
               ({result.source}) — coverage {result.keywordReport?.initialCoverage}% →{
@@ -132,17 +132,17 @@ export default function TailorPanel({
       </div>
 
       <div className="card" data-testid="versions">
-        <h2 className="font-semibold">Versions</h2>
+        <h2 className="card-title">Versions</h2>
         {versions.length === 0 ? (
-          <p className="mt-2 text-sm text-neutral-600" data-testid="versions-empty">
-            Nothing tailored yet.
+          <p className="empty-state mt-3" data-testid="versions-empty">
+            Nothing tailored yet. Pick a posting above and tailor a resume for it.
           </p>
         ) : (
           <ul className="mt-3 space-y-3">
             {versions.map((version) => (
               <li
                 key={version.id}
-                className="flex flex-wrap items-center justify-between gap-2 border-t border-neutral-200 pt-3"
+                className="flex flex-wrap items-center justify-between gap-2 border-t border-line pt-3 first:border-0 first:pt-0"
                 data-testid="version-row"
                 data-approved={version.approvedAt ? "true" : "false"}
               >
@@ -157,7 +157,7 @@ export default function TailorPanel({
                     </a>
                   )}
                   {version.approvedAt ? (
-                    <span className="text-green-700" data-testid="version-approved">
+                    <span className="text-emerald-800" data-testid="version-approved">
                       Approved
                     </span>
                   ) : (

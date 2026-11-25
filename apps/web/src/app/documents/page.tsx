@@ -26,8 +26,15 @@ export default async function DocumentsPage() {
 
   return (
     <div className="space-y-6" data-testid="documents-page">
-      <div className="flex items-center justify-between">
-        <h1 className="text-xl font-semibold">Documents</h1>
+      <div className="page-header">
+        <div>
+          <p className="eyebrow">Workspace</p>
+          <h1 className="page-title mt-1">Documents</h1>
+          <p className="page-lede">
+            Resumes rendered from your master profile, with the ATS score each one
+            earned.
+          </p>
+        </div>
         <Link href="/profile" className="btn-secondary">
           View profile
         </Link>
@@ -36,55 +43,77 @@ export default async function DocumentsPage() {
       <RenderPanel hasProfile={Boolean(profile)} />
 
       <div className="card">
-        <h2 className="font-semibold">Recent documents</h2>
+        <div className="flex items-center justify-between gap-3">
+          <h2 className="card-title">Recent documents</h2>
+          {documents.length > 0 && (
+            <span className="text-xs text-ink-muted">
+              {documents.length} most recent
+            </span>
+          )}
+        </div>
         {documents.length === 0 ? (
-          <p className="mt-2 text-sm text-neutral-600" data-testid="documents-empty">
-            No documents yet.
+          <p className="empty-state mt-4" data-testid="documents-empty">
+            No documents yet. Generate a resume above and it will appear here.
           </p>
         ) : (
-          <table className="mt-3 w-full text-sm" data-testid="documents-table">
-            <thead>
-              <tr className="text-left text-neutral-500">
-                <th scope="col" className="pb-2 font-medium">File</th>
-                <th scope="col" className="pb-2 font-medium">Format</th>
-                <th scope="col" className="pb-2 font-medium">ATS</th>
-                <th scope="col" className="pb-2 font-medium">Created</th>
-                <th scope="col" className="pb-2 font-medium"><span className="sr-only">Actions</span></th>
-              </tr>
-            </thead>
-            <tbody>
-              {documents.map((doc) => {
-                const metadata = (doc.metadata ?? {}) as DocumentMetadata;
-                return (
-                  <tr key={doc.id} className="border-t border-neutral-100">
-                    <td className="py-2">
-                      {metadata.filename ?? `resume.${doc.format}`}
-                    </td>
-                    <td className="py-2 uppercase text-neutral-600">{doc.format}</td>
-                    <td className="py-2">
-                      <span
-                        className={
-                          metadata.ats?.ok ? "badge-green" : "badge-red"
-                        }
-                      >
-                        {metadata.ats?.score ?? "–"}/100
-                      </span>
-                    </td>
-                    <td className="py-2 text-neutral-600">
-                      <span title={exactTime(doc.createdAt)}>
-                        {relativeTime(doc.createdAt)}
-                      </span>
-                    </td>
-                    <td className="py-2 text-right">
-                      <a className="text-blue-700 hover:underline" href={`/api/documents/${doc.id}`}>
-                        Download
-                      </a>
-                    </td>
-                  </tr>
-                );
-              })}
-            </tbody>
-          </table>
+          <div className="table-scroll mt-3">
+            <table className="data-table" data-testid="documents-table">
+              <thead>
+                <tr>
+                  <th scope="col" className="pr-4">
+                    File
+                  </th>
+                  <th scope="col" className="pr-4">
+                    Format
+                  </th>
+                  <th scope="col" className="pr-4">
+                    ATS
+                  </th>
+                  <th scope="col" className="pr-4">
+                    Created
+                  </th>
+                  <th scope="col" className="text-right">
+                    <span className="sr-only">Actions</span>
+                  </th>
+                </tr>
+              </thead>
+              <tbody>
+                {documents.map((doc) => {
+                  const metadata = (doc.metadata ?? {}) as DocumentMetadata;
+                  return (
+                    <tr key={doc.id}>
+                      <td className="py-3 pr-4 font-medium">
+                        {metadata.filename ?? `resume.${doc.format}`}
+                      </td>
+                      <td className="py-3 pr-4 uppercase text-ink-soft">
+                        {doc.format}
+                      </td>
+                      <td className="py-3 pr-4">
+                        <span
+                          className={metadata.ats?.ok ? "badge-green" : "badge-red"}
+                        >
+                          {metadata.ats?.score ?? "–"}/100
+                        </span>
+                      </td>
+                      <td className="py-3 pr-4 text-ink-soft">
+                        <span title={exactTime(doc.createdAt)}>
+                          {relativeTime(doc.createdAt)}
+                        </span>
+                      </td>
+                      <td className="py-3 text-right">
+                        <a
+                          className="font-medium text-blue-700 hover:underline"
+                          href={`/api/documents/${doc.id}`}
+                        >
+                          Download
+                        </a>
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
         )}
       </div>
     </div>

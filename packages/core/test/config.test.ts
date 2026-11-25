@@ -86,3 +86,28 @@ describe("gate 39: step-up is throttled per session and per address first", () =
     expect(stepUpThrottleScope({ sessionFailures: 3, ipFailures: 10 })).toBe("SESSION");
   });
 });
+
+describe("gate 41: sign-in is throttled per address before the account cap", () => {
+  it("refuses one address well below the five-failure account cap", async () => {
+    const {
+      LOGIN_FAILURE_IP_LIMIT,
+      LOGIN_FAILURE_IP_TOTAL_LIMIT,
+      LOGIN_FAILURE_LIMIT,
+      loginThrottleScope,
+    } = await import("../src/auth-policy.js");
+
+    // One address can never reach the account cap by itself...
+    expect(LOGIN_FAILURE_IP_LIMIT).toBe(3);
+    expect(LOGIN_FAILURE_IP_LIMIT).toBeLessThan(LOGIN_FAILURE_LIMIT);
+    // ...while the wider allowance still bounds an address trying many accounts.
+    expect(LOGIN_FAILURE_IP_TOTAL_LIMIT).toBe(10);
+    expect(LOGIN_FAILURE_IP_TOTAL_LIMIT).toBeGreaterThan(LOGIN_FAILURE_IP_LIMIT);
+
+    expect(loginThrottleScope({ pairFailures: 0, ipFailures: 0 })).toBeNull();
+    expect(loginThrottleScope({ pairFailures: 2, ipFailures: 9 })).toBeNull();
+    expect(loginThrottleScope({ pairFailures: 3, ipFailures: 3 })).toBe("IP");
+    expect(loginThrottleScope({ pairFailures: 0, ipFailures: 10 })).toBe("IP_TOTAL");
+    // The pair limit is the narrower dimension, so it answers first.
+    expect(loginThrottleScope({ pairFailures: 3, ipFailures: 10 })).toBe("IP");
+  });
+});

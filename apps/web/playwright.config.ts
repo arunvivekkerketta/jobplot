@@ -26,6 +26,9 @@ export default defineConfig({
   // same Fact rebuild. Serial execution makes each gate's proof deterministic.
   workers: 1,
   fullyParallel: false,
+  // The reset-revocation spec issues a real token through the db CLI, which must
+  // target the same database the web server uses.
+  metadata: { e2eDatabaseUrl: e2eDatabase },
   use: {
     baseURL: BASE_URL,
     trace: "retain-on-failure",
@@ -59,6 +62,10 @@ export default defineConfig({
         AUTH_SECRET: process.env.AUTH_SECRET ?? env.NEXTAUTH_SECRET ?? "e2e-secret-not-for-production",
         APP_ENCRYPTION_KEY: env.APP_ENCRYPTION_KEY ?? Buffer.alloc(32, 7).toString("base64"),
         MOCK_ATS_URL,
+        // Gate 20h presents this exact value as `x-cron-secret` to prove the
+        // cross-account sweep still covers both seeded tenants. Pinned rather
+        // than read from the developer .env so the spec is deterministic.
+        AUTOPILOT_CRON_SECRET: "e2e-cron-secret-not-for-production",
       },
     },
   ],

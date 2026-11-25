@@ -23,16 +23,19 @@ export default async function TailorPage() {
 
   return (
     <div className="space-y-6" data-testid="tailor-page">
-      <div>
-        <h1 className="text-xl font-semibold">Tailor a resume</h1>
-        <p className="mt-1 text-sm text-neutral-600">
-          The tailored resume may only reorder and omit facts from your profile —
-          every claim is checked against the Fact Index before it is rendered.
-        </p>
+      <div className="page-header">
+        <div>
+          <p className="eyebrow">Prepare</p>
+          <h1 className="page-title mt-1">Tailor a resume</h1>
+          <p className="page-lede">
+            The tailored resume may only reorder and omit facts from your profile —
+            every claim is checked against the Fact Index before it is rendered.
+          </p>
+        </div>
       </div>
 
       {!profile ? (
-        <p className="card text-sm text-neutral-600" data-testid="tailor-no-profile">
+        <p className="empty-state" data-testid="tailor-no-profile">
           Import a profile before tailoring.
         </p>
       ) : (

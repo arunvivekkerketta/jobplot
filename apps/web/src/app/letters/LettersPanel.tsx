@@ -180,19 +180,21 @@ export default function LettersPanel({ jobs }: { jobs: JobOption[] }) {
       {draft && (
         <section className="card space-y-3" data-testid="letter-draft">
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <h2 className="font-semibold">{draft.subject}</h2>
-            <span className="text-xs text-neutral-600" data-testid="letter-source">
+            <h2 className="card-title">{draft.subject}</h2>
+            <span className="text-xs text-ink-soft" data-testid="letter-source">
               {draft.checkedClaims} claim(s) checked against your profile ·{" "}
               {draft.source === "model" ? "drafted by the model" : "drafted from your profile"}
             </span>
           </div>
-          <pre className="whitespace-pre-wrap text-sm text-neutral-800">{draft.text}</pre>
+          <pre className="whitespace-pre-wrap rounded-xl bg-surface-muted p-4 font-sans text-sm leading-relaxed text-ink-soft">
+            {draft.text}
+          </pre>
           <div className="flex flex-wrap items-center gap-3">
             <button type="button" className="btn-secondary" disabled={busy} onClick={saveAsAnswer}>
               Save to Answer Bank
             </button>
             {saved && (
-              <p className="text-sm text-green-800" role="status" data-testid="letter-saved">
+              <p className="text-sm text-emerald-800" role="status" data-testid="letter-saved">
                 Saved as {saved.replaceAll("_", " ")} — the claims were re-checked first.
               </p>
             )}

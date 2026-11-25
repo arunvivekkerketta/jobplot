@@ -12,13 +12,16 @@ export default async function AutopilotPage() {
 
   return (
     <div className="space-y-6" data-testid="autopilot-page">
-      <div>
-        <h1 className="text-xl font-semibold">Auto-Pilot</h1>
-        <p className="mt-1 text-sm text-neutral-600">
-          Auto-Pilot submits only to portals you unlock, only above the match
-          threshold, only with an approved resume, and only while the kill switch
-          is off and the daily cap has room. Every action is audited.
-        </p>
+      <div className="page-header">
+        <div>
+          <p className="eyebrow">Ship</p>
+          <h1 className="page-title mt-1">Auto-Pilot</h1>
+          <p className="page-lede">
+            Auto-Pilot submits only to portals you unlock, only above the match
+            threshold, only with an approved resume, and only while the kill switch
+            is off and the daily cap has room. Every action is audited.
+          </p>
+        </div>
       </div>
       <AutopilotPanel initial={status} />
     </div>

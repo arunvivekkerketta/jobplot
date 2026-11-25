@@ -19,22 +19,25 @@ export default async function LettersPage() {
 
   return (
     <div className="space-y-6" data-testid="letters-page">
-      <div>
-        <h1 className="text-xl font-semibold">Letters</h1>
-        <p className="mt-1 text-sm text-neutral-600">
-          Draft a cover letter, a cold email or a reply to an offer. Every draft is
-          marked and every fact in it is checked against your profile before you
-          can use it.
-        </p>
+      <div className="page-header">
+        <div>
+          <p className="eyebrow">Prepare</p>
+          <h1 className="page-title mt-1">Letters</h1>
+          <p className="page-lede">
+            Draft a cover letter, a cold email or a reply to an offer. Every draft
+            is marked and every fact in it is checked against your profile before
+            you can use it.
+          </p>
+        </div>
       </div>
 
       {!profile ? (
-        <p className="card text-sm text-neutral-700" data-testid="letters-needs-profile">
+        <p className="empty-state" data-testid="letters-needs-profile">
           Import your profile first; a letter may only state facts your profile
           already contains.
         </p>
       ) : jobs.length === 0 ? (
-        <p className="card text-sm text-neutral-700" data-testid="letters-needs-job">
+        <p className="empty-state" data-testid="letters-needs-job">
           Import a posting first, then draft a letter for it.
         </p>
       ) : (

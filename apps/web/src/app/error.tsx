@@ -10,20 +10,29 @@ export default function GlobalError({
   reset: () => void;
 }) {
   return (
-    <div className="card space-y-3" data-testid="error-page">
-      <h1 className="text-xl font-semibold">Something went wrong</h1>
-      <p className="text-sm text-neutral-700">
-        The page could not be rendered. Nothing was submitted anywhere; you can try
-        again or go back to your profile.
-      </p>
-      {error.digest && <p className="text-xs text-neutral-600">{error.digest}</p>}
-      <div className="flex flex-wrap gap-3">
-        <button type="button" className="btn-primary" onClick={() => reset()}>
-          Try again
-        </button>
-        <Link href="/profile" className="btn-secondary">
-          Back to profile
-        </Link>
+    <div className="mx-auto max-w-lg" data-testid="error-page">
+      <div className="card space-y-4 p-8">
+        <p className="eyebrow text-red-700">Something broke</p>
+        <h1 className="text-2xl font-semibold tracking-tight">
+          Something went wrong
+        </h1>
+        <p className="text-sm leading-relaxed text-ink-soft">
+          The page could not be rendered. Nothing was submitted anywhere; you can
+          try again or go back to your profile.
+        </p>
+        {error.digest && (
+          <p className="rounded-lg bg-surface-muted px-3 py-2 font-mono text-xs text-ink-muted">
+            {error.digest}
+          </p>
+        )}
+        <div className="flex flex-wrap gap-3">
+          <button type="button" className="btn-primary" onClick={() => reset()}>
+            Try again
+          </button>
+          <Link href="/profile" className="btn-secondary">
+            Back to profile
+          </Link>
+        </div>
       </div>
     </div>
   );

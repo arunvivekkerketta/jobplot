@@ -5,7 +5,9 @@ import { NextResponse, type NextRequest } from "next/server";
  * assets requires a session cookie. Cookie presence is checked here for a
  * cheap redirect; the token itself is verified server-side via auth().
  */
-const PUBLIC_PATHS = ["/login", "/api/auth"];
+// `/reset` and its API are reachable without a session: a locked-out account has
+// no cookie to present, and the one-time token is the credential there.
+const PUBLIC_PATHS = ["/login", "/api/auth", "/reset", "/api/password/reset"];
 
 export function middleware(req: NextRequest) {
   const { pathname } = req.nextUrl;

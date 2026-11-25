@@ -46,8 +46,8 @@ export default function RenderPanel({ hasProfile }: { hasProfile: boolean }) {
   return (
     <div className="card space-y-4" data-testid="render-panel">
       <div>
-        <h2 className="font-semibold">Generate a document</h2>
-        <p className="mt-1 text-sm text-neutral-600">
+        <h2 className="card-title">Generate a document</h2>
+        <p className="mt-1 text-sm text-ink-soft">
           Rendered from the master profile only: every employer, date, bullet
           and skill is checked against the Fact Index before a file is written.
         </p>
@@ -55,7 +55,7 @@ export default function RenderPanel({ hasProfile }: { hasProfile: boolean }) {
 
       <div className="flex flex-wrap items-end gap-3">
         <label className="text-sm">
-          <span className="mb-1 block font-medium text-neutral-600">Format</span>
+          <span className="mb-1 block font-medium text-ink-soft">Format</span>
           <select
             className="input"
             value={format}
@@ -78,21 +78,21 @@ export default function RenderPanel({ hasProfile }: { hasProfile: boolean }) {
           {busy ? "Rendering…" : "Generate resume"}
         </button>
         {!hasProfile && (
-          <p className="text-sm text-neutral-600" data-testid="documents-no-profile">
+          <p className="text-sm text-ink-soft" data-testid="documents-no-profile">
             Import your JSON Resume first.
           </p>
         )}
       </div>
 
       {error && (
-        <p className="text-sm text-red-600" role="alert" data-testid="render-error">
+        <p className="text-sm text-red-700" role="alert" data-testid="render-error">
           {error}
         </p>
       )}
 
       {result && (
         <div className="space-y-3" data-testid="render-result">
-          <p className="text-sm font-medium text-green-700" role="status" aria-live="polite" data-testid="claims-validated">
+          <p className="text-sm font-medium text-emerald-800" role="status" aria-live="polite" data-testid="claims-validated">
             All {result.validation.checkedClaims} claims validated against the profile.
           </p>
           <p className="text-sm" data-testid="ats-score">
@@ -107,7 +107,7 @@ export default function RenderPanel({ hasProfile }: { hasProfile: boolean }) {
               data-testid="document-preview"
               src={`/api/documents/${result.id}?inline=1`}
               sandbox=""
-              className="h-[520px] w-full rounded-md border border-neutral-200 bg-white"
+              className="h-[520px] w-full rounded-md border border-line bg-white"
             />
           )}
           <a

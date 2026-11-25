@@ -36,7 +36,13 @@ export const { handlers, auth, signIn, signOut } = NextAuth({
         // attempt happen in one serialized transaction inside the data layer, so
         // a burst of parallel sign-ins cannot exceed the five-attempt cap. The
         // lockout policy itself still lives in core.
-        const result = await signInWithPassword({ email, password });
+        // Gate 41: the address is part of the throttle, so one source cannot
+        // spend this account's failure budget and lock its owner out.
+        const result = await signInWithPassword({
+          email,
+          password,
+          ip: clientIp(request),
+        });
         if (result.status !== "OK") return null;
 
         // Gate 40: this sign-in becomes its own row, so the owner can revoke this

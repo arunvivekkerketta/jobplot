@@ -54,12 +54,12 @@ export default function MatchPanel() {
         {busy ? "Scoring…" : "Recompute matches"}
       </button>
       {error && (
-        <p className="mt-2 text-sm text-red-600" role="alert" data-testid="recompute-error">
+        <p className="mt-2 text-sm text-red-700" role="alert" data-testid="recompute-error">
           {error}
         </p>
       )}
       {result && (
-        <p className="mt-2 text-sm text-green-700" role="status" aria-live="polite" data-testid="recompute-result">
+        <p className="mt-2 text-sm text-emerald-800" role="status" aria-live="polite" data-testid="recompute-result">
           {result}
         </p>
       )}

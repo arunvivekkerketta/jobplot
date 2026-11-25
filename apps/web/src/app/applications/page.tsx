@@ -58,31 +58,35 @@ export default async function ApplicationsPage({
 
   return (
     <div className="space-y-6" data-testid="applications-page">
-      <div>
-        <h1 className="text-xl font-semibold">Applications</h1>
-        <p className="mt-1 text-sm text-neutral-600">
-          Every application JobPilot has queued, run or submitted, with the reason a
-          stopped one is waiting for you.
-        </p>
+      <div className="page-header">
+        <div>
+          <p className="eyebrow">Ship</p>
+          <h1 className="page-title mt-1">Applications</h1>
+          <p className="page-lede">
+            Every application JobPilot has queued, run or submitted, with the reason
+            a stopped one is waiting for you.
+          </p>
+        </div>
       </div>
 
-      <div className="card grid gap-2 text-sm sm:grid-cols-5" data-testid="application-counts">
-        <p>
-          Queued <strong data-testid="count-queued">{countFor("QUEUED")}</strong>
-        </p>
-        <p>
-          Running <strong data-testid="count-running">{countFor("RUNNING")}</strong>
-        </p>
-        <p>
-          Paused{" "}
-          <strong data-testid="count-paused">{countFor("PAUSED_NEEDS_HUMAN")}</strong>
-        </p>
-        <p>
-          Submitted <strong data-testid="count-submitted">{countFor("SUBMITTED")}</strong>
-        </p>
-        <p>
-          Error <strong data-testid="count-error">{countFor("ERROR")}</strong>
-        </p>
+      <div
+        className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-5"
+        data-testid="application-counts"
+      >
+        {[
+          { label: "Queued", status: "QUEUED", testId: "count-queued" },
+          { label: "Running", status: "RUNNING", testId: "count-running" },
+          { label: "Paused", status: "PAUSED_NEEDS_HUMAN", testId: "count-paused" },
+          { label: "Submitted", status: "SUBMITTED", testId: "count-submitted" },
+          { label: "Error", status: "ERROR", testId: "count-error" },
+        ].map((tile) => (
+          <div key={tile.testId} className="stat">
+            <span className="stat-label">{tile.label}</span>
+            <strong className="stat-value" data-testid={tile.testId}>
+              {countFor(tile.status)}
+            </strong>
+          </div>
+        ))}
       </div>
 
       <ApplicationsPanel

@@ -790,6 +790,7 @@ export async function runApprovedApplication(
         action: "application.approve",
         entityType: "Application",
         entityId: application.id,
+        actorUserId: userId,
         payload: {
           mode: "COPILOT",
           status: result.status,
@@ -816,6 +817,7 @@ export async function runApprovedApplication(
       action: "application.approve.failed",
       entityType: "Application",
       entityId: application.id,
+      actorUserId: userId,
       payload: { message: error instanceof Error ? error.message : "unknown error" },
     });
     return { ok: false, status: 500, error: "Approving the application failed" };

@@ -171,10 +171,15 @@ model ApplicationEvent {
 model LoginAttempt {
   id    String   @id @default(cuid())
   email String
+  /// The address the attempt came from, so one source cannot spend an account's
+  /// failure budget (gate 41). Null only for rows written before that gate.
+  ip    String?
   at    DateTime @default(now())
   ok    Boolean  @default(false)
 
   @@index([email, at])
+  @@index([ip, at])
+  @@index([email, ip, at])
 }
 
 /// One step-up re-authentication attempt, counted per session and per address so
