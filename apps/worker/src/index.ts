@@ -8,6 +8,7 @@ import {
   failStaleAutopilotRuns,
   releaseStaleApplicationClaims,
   saveJobs,
+  sweepExpiredSessions,
   writeAudit,
 } from "@jobpilot/db";
 import { runScheduledTick } from "@jobpilot/autopilot";
@@ -117,6 +118,14 @@ async function main(): Promise<void> {
   // on-demand path (gate 8.3).
   await boss.createQueue(AUTOPILOT_QUEUE);
   await boss.work(AUTOPILOT_QUEUE, async () => {
+    // The recurring maintenance pass. Session rows past their absolute deadline
+    // can never authenticate again, but nothing removed them: this tick is the
+    // only thing that runs on a schedule, so it collects them before spending its
+    // submission slots. It goes first so a retention failure fails the job before
+    // any application is sent, instead of after.
+    const pruned = await sweepExpiredSessions();
+    if (pruned > 0) console.log(`[worker] pruned ${pruned} expired session(s)`);
+
     const report = await runScheduledTick();
     console.log(
       `[worker] autopilot-tick considered=${report.considered} due=${report.due} submitted=${report.submitted}`,

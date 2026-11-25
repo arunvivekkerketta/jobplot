@@ -11,6 +11,7 @@ import {
   encrypt,
   isLoginLocked,
   loginThrottleScope,
+  SESSION_RETENTION_DAYS,
   sessionExpiryFrom,
   sessionState,
   shouldTouchSession,
@@ -1161,6 +1162,23 @@ export async function pruneSessions(before: Date): Promise<number> {
     const { count } = await prisma.session.deleteMany({ where: { expiresAt: { lt: before } } });
     return count;
   });
+}
+
+/**
+ * The retention pass the worker runs on its cron tick (gate 43). `pruneSessions`
+ * existed and was tested, but nothing called it, so dead rows accumulated for
+ * ever. This keeps the cutoff policy in one place: a session is collected once its
+ * absolute deadline is older than `SESSION_RETENTION_DAYS`.
+ *
+ * `now` is injectable so the sweep is deterministic in tests, and the boundary is
+ * exclusive — a row exactly at the cutoff is kept.
+ */
+export async function sweepExpiredSessions(
+  options: { now?: Date; retentionDays?: number } = {},
+): Promise<number> {
+  const now = options.now ?? new Date();
+  const retentionDays = options.retentionDays ?? SESSION_RETENTION_DAYS;
+  return pruneSessions(new Date(now.getTime() - retentionDays * 24 * 60 * 60_000));
 }
 
 export type PasswordChangeResult =

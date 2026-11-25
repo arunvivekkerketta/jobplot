@@ -15,6 +15,21 @@ export const SESSION_IDLE_TIMEOUT_MINUTES = 30;
 export const SESSION_ABSOLUTE_TIMEOUT_HOURS = 8;
 export const SESSION_TOUCH_INTERVAL_SECONDS = 60;
 
+/**
+ * How long a spent session row survives its absolute deadline (gate 43).
+ *
+ * Past `expiresAt` the row cannot authenticate anything — every read checks that
+ * deadline — so what remains is history: useful for a short while when something
+ * looks wrong, worthless afterwards. `pruneSessions` deletes on this boundary and
+ * the worker's cron tick calls it, otherwise the table only ever grows: one row
+ * per sign-in, forever.
+ *
+ * A month is chosen to be comfortably longer than the dead rows could ever matter,
+ * and far longer than the eight-hour session itself so nothing is deleted while it
+ * could still be resumed.
+ */
+export const SESSION_RETENTION_DAYS = 30;
+
 export type SessionState = "ACTIVE" | "IDLE_EXPIRED" | "ABSOLUTE_EXPIRED" | "REVOKED";
 
 /**

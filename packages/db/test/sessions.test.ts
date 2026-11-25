@@ -1,7 +1,11 @@
+import { readFileSync } from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { afterAll, describe, expect, it, vi } from "vitest";
 import {
   SESSION_ABSOLUTE_TIMEOUT_HOURS,
   SESSION_IDLE_TIMEOUT_MINUTES,
+  SESSION_RETENTION_DAYS,
   SESSION_TOUCH_INTERVAL_SECONDS,
 } from "@jobpilot/core";
 import {
@@ -11,6 +15,7 @@ import {
   pruneSessions,
   revokeSession,
   sessionStatus,
+  sweepExpiredSessions,
   touchSession,
 } from "../src/index.js";
 
@@ -189,5 +194,72 @@ describe("gate 40: a session is a row that can be killed on its own", () => {
     expect(removed).toBeGreaterThanOrEqual(1);
     expect(await prisma.session.count({ where: { id: stale.id } })).toBe(0);
     expect(await prisma.session.count({ where: { id: live.id } })).toBe(1);
+  });
+});
+
+const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../..");
+
+/** `SESSION_RETENTION_DAYS` expressed in milliseconds. */
+const RETENTION_MS = SESSION_RETENTION_DAYS * 24 * 60 * 60_000;
+
+/**
+ * A creation time whose absolute deadline is exactly `ms` before `now` — the
+ * deadline is the creation time plus the absolute timeout. Taking `now` as an
+ * argument keeps the boundary case exact instead of a few milliseconds adrift.
+ */
+const createdAgo = (now: Date, ms: number) =>
+  new Date(now.getTime() - ms - SESSION_ABSOLUTE_TIMEOUT_HOURS * 60 * 60_000);
+
+describe("gate 43: the retention sweep runs, and collects only what cannot authenticate", () => {
+  it("removes long-expired sessions and keeps live ones", async () => {
+    const userId = await makeUser();
+    const now = new Date();
+
+    // Deadline more than a month past: only history, never a credential again.
+    const longExpired = await createSession({
+      userId,
+      now: createdAgo(now, RETENTION_MS + 7 * 24 * 60 * 60_000),
+    });
+    // Expired two days ago, but inside the retention window: still kept.
+    const recentlyExpired = await createSession({ userId, now: createdAgo(now, 2 * 24 * 60 * 60_000) });
+    // A session in use right now.
+    const live = await createSession({ userId, now });
+
+    const removed = await sweepExpiredSessions({ now });
+
+    expect(removed).toBeGreaterThanOrEqual(1);
+    expect(await prisma.session.count({ where: { id: longExpired.id } })).toBe(0);
+    expect(await prisma.session.count({ where: { id: recentlyExpired.id } })).toBe(1);
+    expect(await prisma.session.count({ where: { id: live.id } })).toBe(1);
+  });
+
+  it("keeps a session sitting exactly on the retention boundary", async () => {
+    const userId = await makeUser();
+    const now = new Date();
+    // `now - RETENTION_MS` was this session's creation time, so its absolute
+    // deadline is the cutoff itself. The sweep deletes strictly before it.
+    const onBoundary = await createSession({ userId, now: createdAgo(now, RETENTION_MS) });
+
+    await sweepExpiredSessions({ now });
+
+    expect(await prisma.session.count({ where: { id: onBoundary.id } })).toBe(1);
+  });
+
+  it("is wired into the worker's recurring tick, not merely available", async () => {
+    // The bug this closes was a tested function nobody called, which no unit test
+    // of the function can catch. The worker entrypoint runs `main()` on import, so
+    // the call site is checked in the source: the tick must prune, and must do it
+    // before it spends the tick's submission slots.
+    const worker = readFileSync(path.join(repoRoot, "apps/worker/src/index.ts"), "utf8");
+    const sweepAt = worker.indexOf("await sweepExpiredSessions(");
+    expect(sweepAt, "the worker tick must call sweepExpiredSessions").toBeGreaterThan(-1);
+
+    const tickAt = worker.indexOf("await boss.work(AUTOPILOT_QUEUE");
+    const runAt = worker.indexOf("await runScheduledTick(");
+    expect(tickAt).toBeGreaterThan(-1);
+    expect(runAt).toBeGreaterThan(-1);
+    // Inside the tick handler, and ahead of the autopilot run it hosts.
+    expect(sweepAt).toBeGreaterThan(tickAt);
+    expect(sweepAt).toBeLessThan(runAt);
   });
 });

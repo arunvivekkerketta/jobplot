@@ -4763,3 +4763,119 @@ The db suite went from 19 files / 89 tests to 20 files / 93 tests.
 - `.mjs` scripts under `scripts/` and `apps/web/scripts/` are scanned, but
   `docs/`, `.github/` and `packages/db/prisma/migrations/` are not: SQL migrations are
   supposed to be SQL, and they run as the schema, not as application code.
+
+---
+
+## Gate 43: the session retention sweep actually runs
+
+### GATES LEDGER
+
+| Gate # | Sub-Task Name | Observable Outcome | Expected Proof | Status |
+|---|---|---|---|---|
+| 43.1 | Retention is a policy constant | How long a dead session row is kept is a rule in core, not a number in a worker | `SESSION_RETENTION_DAYS = 30` in `packages/core/src/session-policy.ts` | [MET] |
+| 43.2 | One sweep function, documented boundary | A session is collected once its absolute deadline is older than the retention window; a row exactly at the cutoff is kept | `sweepExpiredSessions({now, retentionDays})` in `packages/db/src/index.ts`; strictly-before delete | [MET] |
+| 43.3 | It runs on a schedule | The worker's recurring tick prunes before it spends the tick's submission slots | `await boss.work(AUTOPILOT_QUEUE, …)` calls `sweepExpiredSessions()` first, then `runScheduledTick()` | [MET] |
+| 43.4 | Long-expired rows go, live ones stay | A row whose deadline is more than a month past is deleted; a live one and one expired two days ago are kept | db test, real Postgres | [MET] |
+| 43.5 | The boundary is exact | A row whose deadline is the cutoff itself is kept | db test built from `createdAgo(now, RETENTION_MS)` | [MET] |
+| 43.6 | The wiring cannot silently disappear again | Removing the call from the worker fails the suite | source assertion on the tick handler; mutation run below | [MET] |
+| 43.7 | Existing gates green | lint, typecheck, full suite | real output below | [MET] |
+
+### What changed
+
+`pruneSessions(before)` was implemented and tested in gate 40, and its own
+documentation in GATES.md said the quiet part out loud: "Nothing prunes actively;
+`pruneSessions(before)` exists for a scheduler call". No scheduler call was ever
+written, so every sign-in added a `Session` row that outlived its absolute deadline
+for ever. A row that old cannot authenticate anything — every read checks
+`expiresAt` — so it is pure dead weight that only grows.
+
+- `SESSION_RETENTION_DAYS = 30` joins the other session rules in core, next to the
+  idle and absolute timeouts it sits behind.
+- `sweepExpiredSessions({ now, retentionDays })` turns the policy into the argument
+  `pruneSessions` wants, keeping the cutoff in one place and `now` injectable so the
+  boundary is testable without waiting a month.
+- The worker's `autopilot-tick` handler — the only thing in the deployment that runs
+  on a schedule, and already the place stale application claims are released — now
+  calls the sweep **first**, then `runScheduledTick()`. Pruning before the tick means
+  a retention failure fails the job before any application is sent, rather than after.
+
+The startup block that fails stale runs is deliberately untouched: it runs once per
+process start, which is not a retention policy. The tick runs every fifteen minutes.
+
+### Evidence
+
+```
+$ cd packages/db && pnpm exec tsc --noEmit -p tsconfig.json
+DB_TSC=0
+
+$ cd packages/db && pnpm exec vitest run test/sessions.test.ts
+ ✓ gate 40 > opens a session with its own id and an absolute deadline 2281ms
+ ✓ gate 40 > ends a session that idled past the window, and a touch inside it keeps it alive 6ms
+ ✓ gate 40 > ends a session at its absolute deadline however recently it was used 4ms
+ ✓ gate 40 > revokes one device and leaves the other working 7ms
+ ✓ gate 40 > lists only this account's sessions and marks the current one 6ms
+ ✓ gate 40 > prunes only sessions whose absolute deadline is long past 4ms
+ ✓ gate 43 > removes long-expired sessions and keeps live ones 4ms
+ ✓ gate 43 > keeps a session sitting exactly on the retention boundary 2ms
+ ✓ gate 43 > is wired into the worker's recurring tick, not merely available 0ms
+ Test Files  1 passed (1)
+      Tests  9 passed (9)
+
+$ cd apps/worker && pnpm exec tsc --noEmit -p tsconfig.json
+WORKER_TSC=0
+```
+
+Mutation proof for the wiring assertion — the call removed from the worker, then
+restored byte-for-byte (`cmp` verified) from a copy taken first:
+
+```
+$ node -e '…replace("await sweepExpiredSessions()", "// sweep removed on purpose")…'
+$ cd packages/db && pnpm exec vitest run test/sessions.test.ts -t "wired into the worker"
+AssertionError: the worker tick must call sweepExpiredSessions: expected -1 to be greater than -1
+
+    255|     expect(sweepAt, "the worker tick must call sweepExpiredSessions").…
+$ cp /tmp/worker-index.bak ../../apps/worker/src/index.ts
+restored
+restore verified
+```
+
+Full gates:
+
+```
+$ pnpm lint
+LINT_EXIT=0
+
+$ pnpm typecheck
+TSC_EXIT=0
+
+$ pnpm test
+ @jobpilot/db:test        Test Files  20 passed (20)
+ @jobpilot/db:test             Tests  96 passed (96)
+ @jobpilot/web:test       Test Files  7 passed (7)
+ @jobpilot/web:test            Tests  52 passed (52)
+ @jobpilot/core:test      Test Files  10 passed (10)
+ @jobpilot/core:test           Tests  57 passed (57)
+ @jobpilot/sources:test        Tests  34 passed (34)
+ @jobpilot/llm:test            Tests  58 passed (58)
+ @jobpilot/apply:test          Tests  73 passed (73)
+ @jobpilot/render:test         Tests  25 passed (25)
+ @jobpilot/autopilot:test Test Files  4 passed | 1 skipped (5)
+ Tasks:    8 successful, 8 total
+TEST_EXIT=0
+```
+
+The db suite went from 20 files / 93 tests to 20 files / 96 tests.
+
+### Limits
+
+- The wiring assertion is textual. The worker entrypoint runs `main()` on import
+  (queue connection, health port, signal handlers), so it cannot be imported by a
+  test; what is proven is that the tick handler contains the call, ahead of the
+  autopilot run. No test starts a worker and watches a row disappear.
+- Deletion is not audited: `pruneSessions` runs inside `withSystemWrites` but writes
+  no `AuditLog` row, because audit rows are append-only and a retention sweep would
+  either be unstorable or unbounded. The sweep's effect is visible as the removed
+  count logged by the worker.
+- One statement, no batching: a first run against a very large table deletes in a
+  single `DELETE`. Fine at this scale; a chunked sweep is a separate change if it
+  ever matters.
