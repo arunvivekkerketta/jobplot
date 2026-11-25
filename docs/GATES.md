@@ -5687,3 +5687,99 @@ E2E_EXIT=0
   unit-tested, and the settings page (including this panel) renders under the phase9
   accessibility spec. What is unverified by an automated test is the visual layout of the
   form when it opens.
+
+---
+
+## Gate 51: a password change or reset marks the devices dead
+
+### GATES LEDGER
+
+| Gate # | Sub-Task Name | Observable Outcome | Expected Proof | Status |
+|---|---|---|---|---|
+| 51.1 | The change revokes the session rows | Both devices read `REVOKED` from the list | db test: two sessions `ACTIVE` before, `listSessions` → `["REVOKED","REVOKED"]` after | [MET] |
+| 51.2 | The reason is recorded | `revokedReason` says which path killed it | db test: `["password-change","password-change"]` | [MET] |
+| 51.3 | The reset does the same | The signed-in device reads `REVOKED` | db test: `revokedAt` is a Date, reason `password-reset`, list `REVOKED` | [MET] |
+| 51.4 | It is the same transaction | A refused change revokes nothing | db test: wrong current password → session still `{revokedAt: null, revokedReason: null}`, state `ACTIVE` | [MET] |
+| 51.5 | The audit claim is now true | `sessionsRevoked: true` describes what happened | payload already written; rows now actually revoked in the same transaction | [MET] |
+| 51.6 | Existing gates green | lint, typecheck, full suite, e2e | real output below | [MET] |
+
+### The bug
+
+`changePassword` and `consumePasswordResetToken` bump `User.sessionVersion`, which makes
+every issued JWT fail its next `jwt` callback read. The `Session` rows, though, stayed
+`revokedAt: null` — so `listSessions` answered `state: "ACTIVE"` for devices that could
+no longer authenticate, and the audit payload already claimed `sessionsRevoked: true`
+while the rows said otherwise. A person looking at the device list saw live devices
+they could not use, and the list disagreed with the token check.
+
+### The rule now
+
+Both paths revoke the account's live session rows **inside the transaction that bumps the
+version**:
+
+```ts
+// changePassword
+await tx.session.updateMany({
+  where: { userId: user.id, revokedAt: null },
+  data: { revokedAt: new Date(), revokedReason: "password-change" },
+});
+
+// consumePasswordResetToken
+await tx.session.updateMany({
+  where: { userId: candidate.userId, revokedAt: null },
+  data: { revokedAt: now, revokedReason: "password-reset" },
+});
+```
+
+`revokedAt: null` is part of the predicate, so an already-revoked row keeps its original
+timestamp and reason instead of being overwritten by a later rotation. Because the update
+shares the transaction, a refused change (wrong current password, a lost race on the
+conditional hash update, a replayed reset token) leaves every session exactly as it was.
+
+### Evidence
+
+```
+$ cd packages/db && pnpm exec vitest run test/password.test.ts
+ ✓ test/password.test.ts (15 tests) 5080ms
+ Test Files  1 passed (1)
+      Tests  15 passed (15)
+```
+
+The change case creates two sessions, proves the list reports both `ACTIVE`, runs the
+change, then asserts the list reports `["REVOKED","REVOKED"]` and the rows carry
+`password-change`. The reset case creates one session and asserts `password-reset` plus a
+`REVOKED` list entry. The third case proves the transaction boundary from the other side:
+a wrong current password leaves `{revokedAt: null, revokedReason: null}` and an `ACTIVE`
+state.
+
+```
+$ pnpm lint
+LINT_EXIT=0
+$ pnpm typecheck
+TSC_EXIT=0
+$ pnpm test
+ @jobpilot/llm:test            Tests  58 passed (58)
+ @jobpilot/db:test             Tests  115 passed (115)
+ @jobpilot/web:test            Tests  64 passed (64)
+ @jobpilot/autopilot:test      Tests  24 passed | 1 skipped (25)
+TEST_EXIT=0
+
+$ cd apps/web && pnpm exec playwright test tests/e2e/phase12-auth-revocation.spec.ts tests/e2e/phase13-reset-revocation.spec.ts tests/e2e/phase9-a11y.spec.ts --reporter=line
+  8 passed (1.2m)
+E2E_EXIT=0
+```
+
+`phase12` and `phase13` pass unchanged: a revoked row still answers 401, because the
+`jwt` callback rejects a session whose state is no longer `ACTIVE` exactly as it rejects a
+bumped version.
+
+### Limits
+
+- The revoke is a bulk `updateMany` on `(userId, revokedAt: null)`, so it touches every
+  live device of the account — that is the intent, and there is no per-device exception.
+- Rows are marked, not deleted: the history (when, why) stays readable, and the retention
+  sweep is a separate concern.
+- Sessions created by a process racing the commit *after* the version bump would be
+  unaffected; that cannot happen through the app, because a new session is only created
+  by a sign-in that verifies the new password, but it is worth stating rather than
+  implying the revoke is globally serialized.

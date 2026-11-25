@@ -1654,6 +1654,14 @@ export async function changePassword(input: {
       where: { id: user.id },
       select: { sessionVersion: true },
     });
+    // Gate 51: the version bump already makes every existing token fail on its
+    // next read, but the rows still read ACTIVE, so the device list showed devices
+    // that were dead. Revoking them here keeps the list and the tokens telling the
+    // same story, and inside this transaction a failed change revokes nothing.
+    await tx.session.updateMany({
+      where: { userId: user.id, revokedAt: null },
+      data: { revokedAt: new Date(), revokedReason: "password-change" },
+    });
     await tx.auditLog.create({
       data: {
         actor: "USER",
@@ -1750,6 +1758,13 @@ export async function consumePasswordResetToken(input: {
       where: { id: candidate.userId },
       data: { passwordHash, sessionVersion: { increment: 1 } },
       select: { sessionVersion: true },
+    });
+    // Gate 51: the reset bumps the version, so every session is dead already;
+    // marking the rows in the same transaction is what makes the device list say
+    // so instead of listing live-looking devices nobody can use.
+    await tx.session.updateMany({
+      where: { userId: candidate.userId, revokedAt: null },
+      data: { revokedAt: now, revokedReason: "password-reset" },
     });
     await tx.auditLog.create({
       data: {

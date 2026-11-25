@@ -9,6 +9,8 @@ import {
   changePassword,
   consumePasswordResetToken,
   createPasswordResetToken,
+  createSession,
+  listSessions,
   prisma,
   reauthenticate,
   signInWithPassword,
@@ -79,6 +81,7 @@ function change(input: {
 
 afterAll(async () => {
   await prisma.passwordResetToken.deleteMany({ where: { userId: { in: userIds } } });
+  await prisma.session.deleteMany({ where: { userId: { in: userIds } } });
   // The step-up rows are keyed by session and address, not by account, so a
   // leftover row would count against the next run's budget.
   await prisma.stepUpAttempt.deleteMany({ where: { userId: { in: userIds } } });
@@ -370,12 +373,34 @@ describe("password change requires re-authentication", () => {
       select: { passwordHash: true, sessionVersion: true },
     });
 
+    // Two devices were signed in when the password changed (gate 51).
+    const first = await createSession({ userId, userAgent: "first-device" });
+    const second = await createSession({ userId, userAgent: "second-device" });
+    expect((await listSessions({ userId })).every((device) => device.state === "ACTIVE")).toBe(
+      true,
+    );
+
     const result = await change({
       userId,
       currentPassword: OLD_PASSWORD,
       newPassword: NEW_PASSWORD,
     });
     expect(result).toEqual({ status: "UPDATED", sessionVersion: before.sessionVersion + 1 });
+
+    // The rows the device list reads say REVOKED: the version bump refuses the
+    // tokens either way, but leaving the rows ACTIVE made the list lie.
+    const devices = await listSessions({ userId, currentSessionId: first.id });
+    expect(devices).toHaveLength(2);
+    expect(devices.map((device) => device.state)).toEqual(["REVOKED", "REVOKED"]);
+    const sessionRows = await prisma.session.findMany({
+      where: { id: { in: [first.id, second.id] } },
+      select: { revokedAt: true, revokedReason: true },
+    });
+    expect(sessionRows.every((row) => row.revokedAt !== null)).toBe(true);
+    expect(sessionRows.map((row) => row.revokedReason)).toEqual([
+      "password-change",
+      "password-change",
+    ]);
 
     const after = await prisma.user.findUniqueOrThrow({
       where: { id: userId },
@@ -403,6 +428,28 @@ describe("password change requires re-authentication", () => {
     expect(
       await change({ userId, currentPassword: OLD_PASSWORD, newPassword: RESET_PASSWORD }),
     ).toEqual({ status: "WRONG_PASSWORD" });
+  });
+});
+
+describe("a refused change revokes nothing, because it is the same transaction", () => {
+  it("leaves an active session active when the current password is wrong", async () => {
+    const userId = await makeUser();
+    const session = await createSession({ userId, userAgent: "still-here" });
+
+    expect(
+      await change({
+        userId,
+        currentPassword: "not-the-current-password",
+        newPassword: NEW_PASSWORD,
+      }),
+    ).toEqual({ status: "WRONG_PASSWORD" });
+
+    const [row] = await prisma.session.findMany({
+      where: { id: session.id },
+      select: { revokedAt: true, revokedReason: true },
+    });
+    expect(row).toEqual({ revokedAt: null, revokedReason: null });
+    expect((await listSessions({ userId }))[0]?.state).toBe("ACTIVE");
   });
 });
 
@@ -442,12 +489,24 @@ describe("a reset link is single use, expiring and stored only as a hash", () =>
     const userId = await makeUser();
     const issued = await createPasswordResetToken({ email: await emailOf(userId) });
     if (!issued) throw new Error("expected a reset token");
+    // A device was signed in when the reset happened (gate 51).
+    const session = await createSession({ userId, userAgent: "signed-in-device" });
 
     const result = await consumePasswordResetToken({
       token: issued.token,
       newPassword: RESET_PASSWORD,
     });
     expect(result).toMatchObject({ status: "UPDATED", sessionVersion: 1 });
+
+    // The reset bumps the version, which kills the session; the row has to say so
+    // or the device list keeps offering a revoke for a device nobody can use.
+    const [resetRow] = await prisma.session.findMany({
+      where: { id: session.id },
+      select: { revokedAt: true, revokedReason: true },
+    });
+    expect(resetRow?.revokedAt).toBeInstanceOf(Date);
+    expect(resetRow?.revokedReason).toBe("password-reset");
+    expect((await listSessions({ userId }))[0]?.state).toBe("REVOKED");
 
     const stored = await prisma.user.findUniqueOrThrow({
       where: { id: userId },
