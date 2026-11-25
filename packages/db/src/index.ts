@@ -966,6 +966,76 @@ async function checkPassword(
   return result;
 }
 
+export type SignInResult =
+  | {
+      status: "OK";
+      user: { id: string; email: string; sessionVersion: number };
+    }
+  | { status: "WRONG_PASSWORD" }
+  | { status: "LOCKED" };
+
+/**
+ * Hashed once per process and compared against when the address has no account,
+ * so an unknown address costs the same argon2 work as a real one (M7).
+ */
+const DUMMY_PASSWORD_HASH = hashPassword("dummy-password-that-is-never-valid");
+
+/**
+ * The one sign-in password check (gate 37). Counting, verifying and recording
+ * happen inside a single transaction that first takes a per-address advisory
+ * lock, so parallel attempts for the same address are serialized: the sixth
+ * waiter sees the five recorded failures and is refused instead of adding a
+ * sixth.
+ *
+ * The lock is an advisory one rather than the `FOR UPDATE` row lock that
+ * `checkPassword` uses for step-up, because an address with no account has no
+ * row to lock and those attempts have to be counted under the same cap. It is
+ * released at commit, and the retention delete stays outside the transaction so
+ * a global cleanup cannot extend the serialized section.
+ */
+export async function signInWithPassword(input: {
+  email: string;
+  password: string;
+}): Promise<SignInResult> {
+  const email = input.email.trim().toLowerCase();
+  const user = await prisma.user.findUnique({
+    where: { email },
+    select: { id: true, email: true, passwordHash: true, sessionVersion: true },
+  });
+  const hash = user?.passwordHash ?? (await DUMMY_PASSWORD_HASH);
+  const since = new Date(Date.now() - LOGIN_FAILURE_WINDOW_MINUTES * 60_000);
+
+  const result = await prisma.$transaction(async (tx): Promise<SignInResult> => {
+    // `pg_advisory_xact_lock` returns void, so this is an execute (row count)
+    // rather than a query: `$queryRaw` cannot deserialize a void column.
+    await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${email}))`;
+
+    const failures = await tx.loginAttempt.count({
+      where: { email, ok: false, at: { gte: since } },
+    });
+    // Refuse before verifying, so a locked address cannot be used as an oracle.
+    if (isLoginLocked(failures)) return { status: "LOCKED" };
+
+    const ok = await verifyPassword(hash, input.password);
+    await tx.loginAttempt.create({ data: { email, ok } });
+
+    if (!ok || !user) return { status: "WRONG_PASSWORD" };
+    return {
+      status: "OK",
+      user: { id: user.id, email: user.email, sessionVersion: user.sessionVersion },
+    };
+  }, TX_OPTIONS);
+
+  if (result.status !== "LOCKED") {
+    const cutoff = new Date(
+      Date.now() - LOGIN_ATTEMPT_RETENTION_DAYS * 24 * 60 * 60_000,
+    );
+    await prisma.loginAttempt.deleteMany({ where: { at: { lt: cutoff } } });
+  }
+
+  return result;
+}
+
 export type ReauthResult =
   | { status: "OK" }
   | { status: "WRONG_PASSWORD" }

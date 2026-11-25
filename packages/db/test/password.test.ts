@@ -6,6 +6,7 @@ import {
   createPasswordResetToken,
   prisma,
   reauthenticate,
+  signInWithPassword,
   verifyPassword,
 } from "../src/index.js";
 
@@ -314,6 +315,7 @@ describe("a reset link is single use, expiring and stored only as a hash", () =>
     expect(await verifyPassword(stored.passwordHash, RESET_PASSWORD)).toBe(true);
   });
 
+
   it("refuses an expired, unknown or superseded link", async () => {
     const userId = await makeUser();
     const email = await emailOf(userId);
@@ -350,5 +352,76 @@ describe("a reset link is single use, expiring and stored only as a hash", () =>
     expect(
       await createPasswordResetToken({ email: `${stamp}-nobody@jobpilot.test` }),
     ).toBeNull();
+  });
+});
+
+describe("gate 37: sign-in counts, verifies and records atomically", () => {
+  it("signs in with the right password and records one successful attempt", async () => {
+    const userId = await makeUser();
+    const email = await emailOf(userId);
+
+    // Casing is normalized before the lookup, exactly as the route does it.
+    const result = await signInWithPassword({
+      email: email.toUpperCase(),
+      password: OLD_PASSWORD,
+    });
+    expect(result).toEqual({
+      status: "OK",
+      user: { id: userId, email, sessionVersion: 0 },
+    });
+    expect(await prisma.loginAttempt.count({ where: { email, ok: true } })).toBe(1);
+    expect(await prisma.loginAttempt.count({ where: { email, ok: false } })).toBe(0);
+  });
+
+  it("records exactly the failure limit when one account is tried in parallel", async () => {
+    const userId = await makeUser();
+    const email = await emailOf(userId);
+
+    // Every attempt is in flight before any of them has recorded a failure.
+    // Counting, verifying and inserting share one transaction behind a
+    // per-address advisory lock, so only the first five may record a failure.
+    const results = await Promise.all(
+      Array.from({ length: 12 }, () =>
+        signInWithPassword({ email, password: "not-the-right-password" }),
+      ),
+    );
+
+    expect(results.filter((result) => result.status === "WRONG_PASSWORD")).toHaveLength(
+      LOGIN_FAILURE_LIMIT,
+    );
+    expect(results.filter((result) => result.status === "LOCKED")).toHaveLength(
+      12 - LOGIN_FAILURE_LIMIT,
+    );
+    expect(await prisma.loginAttempt.count({ where: { email, ok: false } })).toBe(
+      LOGIN_FAILURE_LIMIT,
+    );
+
+    // The burst locked the account: the real password is refused, not accepted.
+    expect(await signInWithPassword({ email, password: OLD_PASSWORD })).toEqual({
+      status: "LOCKED",
+    });
+    expect(await prisma.loginAttempt.count({ where: { email, ok: true } })).toBe(0);
+  });
+
+  it("throttles an address with no account under the same cap", async () => {
+    // No User row exists, so there is no row to lock; the advisory lock keys on
+    // the address itself and still serializes the attempts.
+    const email = `${stamp}-ghost@jobpilot.test`;
+
+    const results = await Promise.all(
+      Array.from({ length: 12 }, () =>
+        signInWithPassword({ email, password: "not-the-right-password" }),
+      ),
+    );
+
+    expect(results.filter((result) => result.status === "WRONG_PASSWORD")).toHaveLength(
+      LOGIN_FAILURE_LIMIT,
+    );
+    expect(results.filter((result) => result.status === "LOCKED")).toHaveLength(
+      12 - LOGIN_FAILURE_LIMIT,
+    );
+    expect(await prisma.loginAttempt.count({ where: { email, ok: false } })).toBe(
+      LOGIN_FAILURE_LIMIT,
+    );
   });
 });

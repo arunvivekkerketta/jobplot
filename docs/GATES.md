@@ -4004,7 +4004,111 @@ TYPECHECK_EXIT=0
 
 $ pnpm test
  @jobpilot/db:test   Test Files 14 passed (14), Tests 61 passed (61)
- @jobpilot/web:test  Test Files  6 passed (6), Tests 38 passed (38)
+ @jobpilot/web:test  Test Files 6 passed (6), Tests 38 passed (38)
  Tasks:    8 successful, 8 total
 TEST_EXIT=0
 ```
+
+## Gate 37: atomic sign-in attempt counting
+
+### GATES LEDGER
+
+| Gate # | Sub-Task Name | Observable Outcome | Expected Proof | Status |
+|---|---|---|---|---|
+| 37.1 | Move the whole sign-in check into one data-layer function | `auth.ts` no longer reads a failure count and records an attempt in separate steps | `signInWithPassword` exported by `@jobpilot/db`; `auth.ts` imports neither `recentFailedLogins` nor `recordLoginAttempt` | [MET] |
+| 37.2 | Serialize per address, including addresses with no account | A burst on one address cannot record more than five failures, whether or not the account exists | `pg_advisory_xact_lock(hashtext(email))` is the first statement of the transaction that counts, verifies and records | [MET] |
+| 37.3 | Concurrency test for the cap | 12 parallel sign-ins record exactly five failures | vitest output: 5 `WRONG_PASSWORD`, 7 `LOCKED`, 5 `LoginAttempt` rows | [MET] |
+| 37.4 | Cap holds for an unknown address too | The five-attempt cap applies before an account is known to exist | 12 parallel sign-ins for a nonexistent address: 5 recorded failures, 7 `LOCKED` | [MET] |
+| 37.5 | Lockout still refuses a correct password | A burst leaves the account locked, not open | `signInWithPassword` with the real password returns `LOCKED` | [MET] |
+| 37.6 | Preserve the Auth.js user mapping | Sign-in still yields `id`, `email`, `name`, `sessionVersion` | web unit test on the captured `authorize` | [MET] |
+| 37.7 | Keep existing gates green | Lint, typecheck and the full suite pass | Real command output below | [MET] |
+
+### Why this is a second lock, not a pointer to the first
+
+Gate 36 serialized the step-up checks (`checkPassword`) behind
+`SELECT id FROM "User" ... FOR UPDATE`. Sign-in could not reuse that lock: the
+provider read `recentFailedLogins`, then verified, then called
+`recordLoginAttempt`, and for an address with no account there is no user row to
+lock at all. Twelve parallel attempts on a real account all saw fewer than five
+failures and all inserted, so the cap could be blown before any lockout applied.
+
+Sign-in now runs through one function. The advisory lock is keyed on the
+normalized address, so it covers unknown addresses too and is released at commit:
+
+```ts
+export async function signInWithPassword(input: {
+  email: string;
+  password: string;
+}): Promise<SignInResult> {
+  const email = input.email.trim().toLowerCase();
+  const user = await prisma.user.findUnique({ where: { email }, select: { ... } });
+  const hash = user?.passwordHash ?? (await DUMMY_PASSWORD_HASH);
+
+  const result = await prisma.$transaction(async (tx): Promise<SignInResult> => {
+    // `pg_advisory_xact_lock` returns void, so this is an execute (row count)
+    // rather than a query: `$queryRaw` cannot deserialize a void column.
+    await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${email}))`;
+
+    const failures = await tx.loginAttempt.count({
+      where: { email, ok: false, at: { gte: since } },
+    });
+    if (isLoginLocked(failures)) return { status: "LOCKED" };
+
+    const ok = await verifyPassword(hash, input.password);
+    await tx.loginAttempt.create({ data: { email, ok } });
+
+    if (!ok || !user) return { status: "WRONG_PASSWORD" };
+    return { status: "OK", user: { ... } };
+  }, TX_OPTIONS);
+```
+
+`auth.ts` keeps only the mapping onto the Auth.js user, so the policy still lives
+in `@jobpilot/core` (`isLoginLocked`, `LOGIN_FAILURE_LIMIT`) and the credential
+handling still lives in the data layer.
+
+A `Credentials()` provider keeps its handler at `provider.options.authorize`, not
+at `provider.authorize` (that one is the placeholder `() => null`), which the new
+web test had to be corrected to read.
+
+### Real output
+
+```
+$ cd packages/db && pnpm exec vitest run test/password.test.ts --reporter=verbose
+ ✓ test/password.test.ts > gate 37: sign-in counts, verifies and records atomically > signs in with the right password and records one successful attempt 21ms
+ ✓ test/password.test.ts > gate 37: sign-in counts, verifies and records atomically > records exactly the failure limit when one account is tried in parallel 148ms
+ ✓ test/password.test.ts > gate 37: sign-in counts, verifies and records atomically > throttles an address with no account under the same cap 82ms
+ Test Files  1 passed (1)
+      Tests  12 passed (12)
+   Duration  13.21s (transform 220ms, setup 13ms, collect 448ms, tests 12.03s, environment 0ms, prepare 284ms)
+DB_TEST_EXIT=0
+
+$ cd apps/web && pnpm exec vitest run test/sessionRevocation.test.ts --reporter=verbose
+ ✓ test/sessionRevocation.test.ts > sign-in is one atomic check (gate 37) > maps an accepted password onto the Auth.js user, version included 0ms
+ ✓ test/sessionRevocation.test.ts > sign-in is one atomic check (gate 37) > refuses a wrong password and a locked address alike 0ms
+ ✓ test/sessionRevocation.test.ts > sign-in is one atomic check (gate 37) > refuses credentials that are not strings without touching the database 0ms
+ Test Files  1 passed (1)
+      Tests  9 passed (9)
+WEB_TEST_EXIT=0
+
+$ pnpm lint
+LINT_EXIT=0
+
+$ pnpm typecheck
+TYPECHECK_EXIT=0
+
+$ pnpm test
+ @jobpilot/db:test        Test Files  14 passed (14)
+ @jobpilot/db:test             Tests  64 passed (64)
+ @jobpilot/web:test       Test Files  6 passed (6)
+ @jobpilot/web:test            Tests  41 passed (41)
+ Tasks:    8 successful, 8 total
+TEST_EXIT=0
+```
+
+The suite went from 61 to 64 db tests and 38 to 41 web tests; the three added
+cases in each package are the ones above.
+
+Browser check against the running dev server: signing in through `/login` with
+the seeded admin reached `http://127.0.0.1:3000/profile`, so the new `authorize`
+path still issues a session. The Playwright specs were not re-run for this gate.
+

@@ -1,19 +1,6 @@
 import NextAuth from "next-auth";
 import Credentials from "next-auth/providers/credentials";
-import { isLoginLocked, LOGIN_FAILURE_WINDOW_MINUTES } from "@jobpilot/core";
-import {
-  hashPassword,
-  prisma,
-  recentFailedLogins,
-  recordLoginAttempt,
-  verifyPassword,
-} from "@jobpilot/db";
-
-/**
- * Hashed once at module load and compared against when the address does not
- * exist, so a sign-in for an unknown user costs the same work as a real one (M7).
- */
-const dummyHash = hashPassword("dummy-password-that-is-never-valid");
+import { prisma, signInWithPassword } from "@jobpilot/db";
 
 export const { handlers, auth, signIn, signOut } = NextAuth({
   trustHost: true,
@@ -38,34 +25,45 @@ export const { handlers, auth, signIn, signOut } = NextAuth({
         // still find the account.
         const email = rawEmail.trim().toLowerCase();
 
-        // Too many recent failures: refuse without touching the password, so the
-        // response cannot be used as a fast oracle (M7).
-        // The window and the limit live in core, so the policy has one source.
-        if (
-          isLoginLocked(
-            await recentFailedLogins(email, LOGIN_FAILURE_WINDOW_MINUTES),
-          )
-        ) {
-          return null;
-        }
+        // Gate 37: the failure count, the password check and the recorded
+        // attempt happen in one serialized transaction inside the data layer, so
+        // a burst of parallel sign-ins cannot exceed the five-attempt cap. The
+        // lockout policy itself still lives in core.
+        const result = await signInWithPassword({ email, password });
+        if (result.status !== "OK") return null;
 
-        const user = await prisma.user.findUnique({ where: { email } });
-        const hash = user?.passwordHash ?? (await dummyHash);
-        const valid = await verifyPassword(hash, password);
-
-        if (!user || !valid) {
-          await recordLoginAttempt(email, false);
-          return null;
-        }
-
-        await recordLoginAttempt(email, true);
-        return { id: user.id, email: user.email, name: user.email };
+        return {
+          id: result.user.id,
+          email: result.user.email,
+          name: result.user.email,
+          sessionVersion: result.user.sessionVersion,
+        };
       },
     }),
   ],
   callbacks: {
     async jwt({ token, user }) {
-      if (user) token.uid = user.id;
+      if (user) {
+        token.uid = user.id;
+        // The version this token is signed with. A password change or reset
+        // bumps the stored value, and the next read below rejects this token.
+        token.sv = (user as { sessionVersion?: number }).sessionVersion ?? 0;
+        return token;
+      }
+
+      const uid = typeof token.uid === "string" ? token.uid : null;
+      // A token this stack did not issue cannot name an account.
+      if (!uid) return null;
+
+      // JWTs are stateless, so the only way to revoke one is to ask the database
+      // on every session read. Returning null makes Auth.js clear the cookie and
+      // answer with no session (server-side revocation, not a client hint).
+      const current = await prisma.user.findUnique({
+        where: { id: uid },
+        select: { sessionVersion: true },
+      });
+      const version = typeof token.sv === "number" ? token.sv : 0;
+      if (!current || current.sessionVersion !== version) return null;
       return token;
     },
     async session({ session, token }) {
