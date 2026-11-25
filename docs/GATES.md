@@ -5382,3 +5382,117 @@ run before it is quoted above.
 - `PRISMA_POOL_LIMIT` bounds the e2e server only. The thirty-to-sixty idle connections
   held by a long-running `pnpm dev` are untouched; the underlying HMR pool growth is a
   separate issue that the bound makes survivable rather than solved.
+
+---
+
+## Gate 48: the password change is a step-up too
+
+### GATES LEDGER
+
+| Gate # | Sub-Task Name | Observable Outcome | Expected Proof | Status |
+|---|---|---|---|---|
+| 48.1 | One throttled check, both paths | Step-up and password change share one check | `checkStepUp` called by `reauthenticate` and `changePassword`; the old account-only `checkPassword` is gone | [MET] |
+| 48.2 | A stolen session cannot lock the owner out | Five wrong current passwords from one session cost the account three failures | db test: owner changes the password from another session (`UPDATED`), stolen session `THROTTLED {scope:"SESSION"}` | [MET] |
+| 48.3 | The address dimension applies across accounts | Ten failures from one address over two accounts throttle a third | db test: third account `THROTTLED`, its own failure count `0` | [MET] |
+| 48.4 | The account lock stays the last resort | Failures no single session or address explains still lock | db test: five sessions on five addresses → `LOCKED`; correct password refused while locked | [MET] |
+| 48.5 | Nothing advances the account count when throttled | A burst records exactly the checked failures | rewritten gate 36 test: 12 parallel → 3 `WRONG_PASSWORD`, 9 `THROTTLED`, 3 `loginAttempt` rows, 3 `password.change.failed`, 9 `password.change.throttled` | [MET] |
+| 48.6 | The gate 36 concurrency test matches the policy | It asserts checked-failures and throttled-rest | same test, no longer expects `LOCKED` for one session's burst | [MET] |
+| 48.7 | The route behaves like the step-up gate | 429 + `Retry-After` + owner notified, session hash and address passed down | web tests: `sessionKey`/`ip` in the call; `SESSION` message; `notifyStepUpThrottled` called | [MET] |
+| 48.8 | No address still means no address dimension | Header-less change relies on the session and account caps only | unchanged `checkStepUp` branch (gate 47), covered by the db suite | [MET] |
+| 48.9 | Existing gates green | lint, typecheck, full suite, e2e | real output below | [MET] |
+
+### The bug
+
+Gate 39 put per-session and per-address throttles in front of step-up re-authentication
+(settings, autopilot, portal unlock) so a stolen cookie could spend at most three
+attempts before being refused. The password change had its own path: `checkPassword`
+counted only the **account**, so a stolen session could send five wrong current
+passwords to `POST /api/password/change` and lock the real owner out for fifteen
+minutes — the exact denial of service gate 39 removed everywhere else, still open on
+the one endpoint whose purpose is re-authenticating.
+
+### The rule now
+
+`checkPassword` is deleted; there is one `checkStepUp` in `@jobpilot/db`, and both
+`reauthenticate` and `changePassword` call it. It takes the session lock and the address
+lock (when there is an address), then the user row, counts failures on all three
+dimensions, refuses before verifying, and records a `StepUpAttempt` for every attempt
+that got as far as checking the password. Only those checked failures create a
+`LoginAttempt` row, which is what keeps a throttled attempt from advancing the account
+count.
+
+For the password change that means:
+
+- three wrong current passwords in one session refuse that session (`THROTTLED`,
+  `scope: "SESSION"`) without touching the owner's other sessions;
+- an address can carry a larger allowance across accounts, as it does for sign-in;
+- the account lock is unchanged and still last: it is reached only by failures spread
+  over sessions and addresses no single throttle explains;
+- a request with no proxy address (gate 47) skips the address lock and count entirely.
+
+`POST /api/password/change` now passes `sessionKeyFor(req)` and `clientIp(req)` and maps
+`THROTTLED` through `stepUpThrottledResponse` — the same 429, the same `Retry-After`,
+the same owner notification the step-up gate uses (gate 45), which was moved out of
+`requireStepUp` so both paths cannot drift.
+
+### The test that was contradicting this
+
+The gate 36 concurrency test fired twelve parallel wrong current passwords from one
+session and expected five `WRONG_PASSWORD` and seven `LOCKED` — under the new policy that
+burst is three checked failures and nine session throttles, and the account is never
+locked. It is rewritten to assert the new shape, and the account-lock case it used to
+cover was moved to the case that actually reaches it (five sessions, five addresses).
+
+### Evidence
+
+```
+$ cd packages/db && pnpm exec vitest run test/password.test.ts test/stepUpThrottle.test.ts test/loginThrottle.test.ts
+ ✓ password change requires re-authentication > refuses a wrong current password without touching the stored hash 2176ms
+ ✓ password change requires re-authentication > locks re-authentication after the sign-in failure limit
+ ✓ password change requires re-authentication > parallel wrong attempts cannot record more than the failure limit 2266ms
+ ✓ password change requires re-authentication > a stolen session cannot lock the owner out of the password change
+ ✓ password change requires re-authentication > throttles a guessing address even when every attempt uses a new session
+ ✓ gate 39 > throttles one session without spending the account's failure budget
+ ✓ gate 39 > cannot exceed the session limit under parallel attempts
+ ✓ gate 47 > cannot throttle another account's step-up
+ Test Files  3 passed (3)
+      Tests  30 passed (30)
+$
+
+$ cd packages/db && pnpm exec vitest run        # second run: cleanup of step-up rows proven
+ Test Files  20 passed (20)
+      Tests  111 passed (111)
+
+$ cd apps/web && pnpm exec vitest run test/passwordChangeRoute.test.ts test/stepUp.test.ts
+ ✓ POST /api/password/change maps the lockout to 429 > throttles the change on this session and address, not only the account
+ ✓ POST /api/password/change maps the lockout to 429 > answers 429 with Retry-After when re-authentication is locked
+ ✓ settings step-up > still refuses with 429 when the notification itself fails
+ Test Files  2 passed (2)
+      Tests  13 passed (13)
+
+$ pnpm lint
+LINT_EXIT=0
+$ pnpm typecheck
+TSC_EXIT=0
+$ pnpm test
+ @jobpilot/web:test   Test Files  8 passed (8)
+ @jobpilot/web:test        Tests  60 passed (60)
+ (db and autopilot replayed from cache with the same exit status)
+TEST_EXIT=0
+
+$ cd apps/web && pnpm exec playwright test tests/e2e/phase12-auth-revocation.spec.ts tests/e2e/phase13-reset-revocation.spec.ts tests/e2e/phase9-a11y.spec.ts tests/e2e/phase3.spec.ts --reporter=line
+  13 passed (1.5m)
+E2E_EXIT=0
+```
+
+### Limits
+
+- Three attempts per session is a per-cookie budget: an attacker who takes a session can
+  still try three passwords with it, and one who can obtain a new session (sign in with
+  the password they are trying to recover) is outside this throttle by construction.
+- The address allowance is shared by everyone behind one NAT, which is the reason it is
+  larger than the session one; on a busy shared address the effective per-attacker
+  budget is the account lock, as it always was.
+- The password change now needs a session cookie to be throttled usefully. `sessionKeyFor`
+  returns `"unattributed"` when the cookie is missing; `requireUserRequest` rejects such
+  a request before the change runs, so that bucket stays unreachable.

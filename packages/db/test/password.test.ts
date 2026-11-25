@@ -1,5 +1,10 @@
 import { afterAll, describe, expect, it, vi } from "vitest";
-import { LOGIN_FAILURE_LIMIT, LOGIN_FAILURE_WINDOW_MINUTES } from "@jobpilot/core";
+import {
+  LOGIN_FAILURE_LIMIT,
+  LOGIN_FAILURE_WINDOW_MINUTES,
+  STEP_UP_IP_FAILURE_LIMIT,
+  STEP_UP_SESSION_FAILURE_LIMIT,
+} from "@jobpilot/core";
 import {
   changePassword,
   consumePasswordResetToken,
@@ -50,8 +55,33 @@ async function emailOf(userId: string): Promise<string> {
   return user.email;
 }
 
+/**
+ * A fresh session and address per call. Both step-up throttles count across
+ * accounts — the key is the cookie hash or the address, not the user — so a
+ * shared literal here would let one case's failures throttle another case's.
+ */
+let stepUpSeq = 0;
+function stepUpArgs(): { sessionKey: string; ip: string } {
+  stepUpSeq += 1;
+  return { sessionKey: `pw-session-${stamp}-${stepUpSeq}`, ip: `192.0.2.${stepUpSeq}` };
+}
+
+/** `change` with its own session and address, for the single-attempt cases. */
+function change(input: {
+  userId: string;
+  currentPassword: string;
+  newPassword: string;
+  sessionKey?: string;
+  ip?: string | null;
+}) {
+  return changePassword({ ...stepUpArgs(), ...input });
+}
+
 afterAll(async () => {
   await prisma.passwordResetToken.deleteMany({ where: { userId: { in: userIds } } });
+  // The step-up rows are keyed by session and address, not by account, so a
+  // leftover row would count against the next run's budget.
+  await prisma.stepUpAttempt.deleteMany({ where: { userId: { in: userIds } } });
   // Audit rows are append-only now: cleanup leaves them in place.
   await prisma.loginAttempt.deleteMany({ where: { email: { contains: stamp } } });
   await prisma.user.deleteMany({ where: { id: { in: userIds } } });
@@ -66,7 +96,7 @@ describe("password change requires re-authentication", () => {
       select: { passwordHash: true, sessionVersion: true },
     });
 
-    const result = await changePassword({
+    const result = await change({
       userId,
       currentPassword: "not-the-current-password",
       newPassword: NEW_PASSWORD,
@@ -96,9 +126,12 @@ describe("password change requires re-authentication", () => {
     const userId = await makeUser();
     const email = await emailOf(userId);
 
+    // One failure from each of five sessions on five addresses. No single session
+    // or address throttle explains that, so the account lock is what stops it: it
+    // stays the last resort for a password change too (gate 48).
     for (let attempt = 0; attempt < LOGIN_FAILURE_LIMIT; attempt += 1) {
       expect(
-        await changePassword({
+        await change({
           userId,
           currentPassword: "not-the-current-password",
           newPassword: NEW_PASSWORD,
@@ -109,7 +142,7 @@ describe("password change requires re-authentication", () => {
     // Even the correct password is refused now: a stolen session cannot keep
     // guessing through this endpoint while sign-in itself is locked.
     expect(
-      await changePassword({ userId, currentPassword: OLD_PASSWORD, newPassword: NEW_PASSWORD }),
+      await change({ userId, currentPassword: OLD_PASSWORD, newPassword: NEW_PASSWORD }),
     ).toEqual({ status: "LOCKED" });
 
     const stored = await prisma.user.findUniqueOrThrow({
@@ -134,7 +167,7 @@ describe("password change requires re-authentication", () => {
       data: { at: new Date(Date.now() - (LOGIN_FAILURE_WINDOW_MINUTES + 1) * 60_000) },
     });
     expect(
-      await changePassword({ userId, currentPassword: OLD_PASSWORD, newPassword: NEW_PASSWORD }),
+      await change({ userId, currentPassword: OLD_PASSWORD, newPassword: NEW_PASSWORD }),
     ).toMatchObject({ status: "UPDATED", sessionVersion: 1 });
   });
 
@@ -142,38 +175,151 @@ describe("password change requires re-authentication", () => {
     const userId = await makeUser();
     const email = await emailOf(userId);
 
-    // Every attempt starts before any of them has recorded a failure. The row
-    // lock makes count+verify+insert one critical section, so only the first
-    // five can be WRONG_PASSWORD; the rest must observe the lockout.
+    const { sessionKey, ip } = stepUpArgs();
+
+    // Every attempt starts before any of them has recorded a failure, all from
+    // one session on one address. The session limit is what the burst meets
+    // first; the row lock makes count+verify+insert one critical section, so the
+    // checked attempts cannot exceed it. Under the old account-only policy this
+    // burst filled the account allowance and locked the owner out (gate 48).
     const results = await Promise.all(
       Array.from({ length: 12 }, () =>
         changePassword({
           userId,
           currentPassword: "not-the-current-password",
           newPassword: NEW_PASSWORD,
+          sessionKey,
+          ip,
         }),
       ),
     );
 
+    // Checked failures, throttled rest — never more checked than the limit.
     expect(results.filter((result) => result.status === "WRONG_PASSWORD")).toHaveLength(
-      LOGIN_FAILURE_LIMIT,
+      STEP_UP_SESSION_FAILURE_LIMIT,
     );
-    expect(results.filter((result) => result.status === "LOCKED")).toHaveLength(
-      12 - LOGIN_FAILURE_LIMIT,
-    );
+    const throttled = results.filter((result) => result.status === "THROTTLED");
+    expect(throttled).toHaveLength(12 - STEP_UP_SESSION_FAILURE_LIMIT);
+    expect(
+      throttled.every((result) => result.status === "THROTTLED" && result.scope === "SESSION"),
+    ).toBe(true);
+
+    // Only the checked failures reached the account budget, which is why the
+    // owner is not locked out by a stolen session's burst.
     expect(await prisma.loginAttempt.count({ where: { email, ok: false } })).toBe(
-      LOGIN_FAILURE_LIMIT,
+      STEP_UP_SESSION_FAILURE_LIMIT,
     );
     expect(
       await prisma.auditLog.count({
         where: { action: "password.change.failed", actorUserId: userId },
       }),
-    ).toBe(LOGIN_FAILURE_LIMIT);
-
-    // The real password is refused too: the burst did not leave a window open.
+    ).toBe(STEP_UP_SESSION_FAILURE_LIMIT);
     expect(
-      await changePassword({ userId, currentPassword: OLD_PASSWORD, newPassword: NEW_PASSWORD }),
-    ).toEqual({ status: "LOCKED" });
+      await prisma.auditLog.count({
+        where: { action: "password.change.throttled", actorUserId: userId },
+      }),
+    ).toBe(12 - STEP_UP_SESSION_FAILURE_LIMIT);
+
+    // The real password is refused from the spent session, even though the
+    // account itself is fine.
+    expect(
+      await changePassword({
+        userId,
+        currentPassword: OLD_PASSWORD,
+        newPassword: NEW_PASSWORD,
+        sessionKey,
+        ip,
+      }),
+    ).toEqual({
+      status: "THROTTLED",
+      scope: "SESSION",
+      retryAfterSeconds: LOGIN_FAILURE_WINDOW_MINUTES * 60,
+    });
+
+    // Another session of the same owner still changes the password: the burst did
+    // not leave an account-wide window closed.
+    expect(
+      await change({ userId, currentPassword: OLD_PASSWORD, newPassword: NEW_PASSWORD }),
+    ).toMatchObject({ status: "UPDATED", sessionVersion: 1 });
+  });
+
+  it("a stolen session cannot lock the owner out of the password change", async () => {
+    const userId = await makeUser();
+    const email = await emailOf(userId);
+    const stolen = stepUpArgs();
+
+    // Guessing past the session limit answers THROTTLED from then on, so five
+    // wrong passwords here cost the account three failures, not five.
+    for (let attempt = 0; attempt < LOGIN_FAILURE_LIMIT; attempt += 1) {
+      const result = await changePassword({
+        userId,
+        currentPassword: "guessing",
+        newPassword: NEW_PASSWORD,
+        ...stolen,
+      });
+      expect(["WRONG_PASSWORD", "THROTTLED"]).toContain(result.status);
+    }
+    expect(await prisma.loginAttempt.count({ where: { email, ok: false } })).toBe(
+      STEP_UP_SESSION_FAILURE_LIMIT,
+    );
+
+    // The stolen session keeps being refused before the password is checked…
+    expect(
+      await changePassword({
+        userId,
+        currentPassword: OLD_PASSWORD,
+        newPassword: RESET_PASSWORD,
+        ...stolen,
+      }),
+    ).toEqual({
+      status: "THROTTLED",
+      scope: "SESSION",
+      retryAfterSeconds: LOGIN_FAILURE_WINDOW_MINUTES * 60,
+    });
+
+    // …and the owner, in another session, changes the password normally.
+    expect(
+      await change({ userId, currentPassword: OLD_PASSWORD, newPassword: NEW_PASSWORD }),
+    ).toMatchObject({ status: "UPDATED", sessionVersion: 1 });
+  });
+
+  it("throttles a guessing address even when every attempt uses a new session", async () => {
+    const userId = await makeUser();
+    const secondUserId = await makeUser();
+    const bystanderId = await makeUser();
+    const ip = "192.0.2.240";
+
+    // Two accounts' worth of sessions on one address: the session throttle cannot
+    // see this, and neither account alone reaches the account lock.
+    const guess = async (target: string, attempt: number) =>
+      (
+        await changePassword({
+          userId: target,
+          currentPassword: "guessing",
+          newPassword: NEW_PASSWORD,
+          sessionKey: `pw-address-${stamp}-${attempt}`,
+          ip,
+        })
+      ).status;
+
+    let attempt = 0;
+    for (let n = 0; n < LOGIN_FAILURE_LIMIT; n += 1) {
+      attempt += 1;
+      expect(await guess(userId, attempt)).toBe("WRONG_PASSWORD");
+    }
+    for (let n = 0; n < STEP_UP_IP_FAILURE_LIMIT - LOGIN_FAILURE_LIMIT; n += 1) {
+      attempt += 1;
+      expect(await guess(secondUserId, attempt)).toBe("WRONG_PASSWORD");
+    }
+
+    // The address is spent: a third account on it is refused before its password
+    // is checked, and its own budget is untouched.
+    expect(await guess(bystanderId, (attempt += 1))).toBe("THROTTLED");
+    expect(
+      await prisma.loginAttempt.count({
+        where: { email: await emailOf(bystanderId), ok: false },
+      }),
+    ).toBe(0);
   });
 
   it("step-up reauthentication uses the same lockout as password change", async () => {
@@ -224,7 +370,7 @@ describe("password change requires re-authentication", () => {
       select: { passwordHash: true, sessionVersion: true },
     });
 
-    const result = await changePassword({
+    const result = await change({
       userId,
       currentPassword: OLD_PASSWORD,
       newPassword: NEW_PASSWORD,
@@ -255,7 +401,7 @@ describe("password change requires re-authentication", () => {
 
     // The old password is no longer a valid re-authentication.
     expect(
-      await changePassword({ userId, currentPassword: OLD_PASSWORD, newPassword: RESET_PASSWORD }),
+      await change({ userId, currentPassword: OLD_PASSWORD, newPassword: RESET_PASSWORD }),
     ).toEqual({ status: "WRONG_PASSWORD" });
   });
 });

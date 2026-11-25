@@ -2,7 +2,10 @@ import { NextResponse } from "next/server";
 import { z } from "zod";
 import { LOGIN_FAILURE_WINDOW_MINUTES } from "@jobpilot/core";
 import { changePassword } from "@jobpilot/db";
+import { clientIp } from "@/lib/client-ip";
 import { requireUserRequest } from "@/lib/guard";
+import { sessionKeyFor } from "@/lib/session-key";
+import { stepUpThrottledResponse } from "@/lib/step-up";
 
 export const dynamic = "force-dynamic";
 
@@ -33,11 +36,20 @@ export async function POST(req: Request) {
     );
   }
 
+  // The change is a step-up: it is throttled on this session and this address
+  // before the password is checked (gate 48), so a stolen cookie cannot spend the
+  // owner's account allowance guessing the current password.
   const result = await changePassword({
     userId,
     currentPassword: parsed.data.currentPassword,
     newPassword: parsed.data.newPassword,
+    sessionKey: sessionKeyFor(req),
+    ip: clientIp(req),
   });
+
+  if (result.status === "THROTTLED") {
+    return stepUpThrottledResponse(userId, result);
+  }
 
   if (result.status === "WRONG_PASSWORD") {
     return NextResponse.json(
