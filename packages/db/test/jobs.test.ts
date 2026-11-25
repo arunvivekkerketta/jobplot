@@ -18,6 +18,9 @@ function posting(url: string, descriptionText: string) {
 
 afterAll(async () => {
   await prisma.job.deleteMany({ where: { canonicalUrl: { contains: stamp } } });
+  // The attribution test's account. Audit rows carry no foreign key, so the trail
+  // outlives the account it describes.
+  await prisma.user.deleteMany({ where: { email: { contains: stamp } } });
   // Audit rows are append-only now: cleanup leaves them in place.
   await prisma.$disconnect();
 });
@@ -94,5 +97,48 @@ describe("gate 3.11: every import is audited", () => {
     expect(audits.length).toBeGreaterThanOrEqual(3);
     expect(audits.some((row) => row.actor === "SYSTEM")).toBe(true);
     expect(JSON.stringify(audits.at(-1)!.payload)).toContain('"total":1');
+  });
+});
+
+describe("gate 46: an import by a signed-in account names that account", () => {
+  it("records actorUserId, so the owner's own import is on their audit page", async () => {
+    // The audit page shows rows attributed to the signed-in account (gate 20j).
+    // A Job row is global, but the paste is this person's action, so the row must
+    // name them or it is invisible to the only person who could care.
+    const email = `${stamp}-importer@jobpilot.test`;
+    const actor = await prisma.user.create({
+      data: { email, passwordHash: "not-a-real-hash" },
+      select: { id: true },
+    });
+
+    await saveJobs([posting(`${plainUrl}?utm_source=importer`, "Imported by a person.")], {
+      actor: "USER",
+      actorUserId: actor.id,
+    });
+
+    const rows = await prisma.auditLog.findMany({
+      where: { action: "job.import", actorUserId: actor.id },
+      select: { actor: true, actorUserId: true },
+    });
+    expect(rows).toEqual([{ actor: "USER", actorUserId: actor.id }]);
+  });
+
+  it("leaves the column null for a batch no account asked for", async () => {
+    await saveJobs([posting(`${plainUrl}?utm_source=worker`, "Fetched by the worker.")], {
+      actor: "SYSTEM",
+    });
+
+    const row = await prisma.auditLog.findFirst({
+      where: {
+        action: "job.import",
+        actor: "SYSTEM",
+        at: { gte: startedAt },
+        payload: { path: ["sources"], array_contains: ["manual"] },
+      },
+      orderBy: { at: "desc" },
+      select: { actorUserId: true },
+    });
+    // A worker sweep has no account behind it; inventing one would be a lie.
+    expect(row?.actorUserId).toBeNull();
   });
 });

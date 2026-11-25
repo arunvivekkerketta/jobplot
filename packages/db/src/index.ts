@@ -243,10 +243,18 @@ export interface SaveJobsResult {
  * from a board, an email link or a manual paste updates one row instead of
  * creating duplicates (gates 3.10, 3.11). The `job.import` audit row is written
  * in the same transaction as the postings (I8).
+ *
+ * `actorUserId` says whose action this was (gate 46). The *job* row is global
+ * content with no owner, but a person pasting a posting or fetching a board is
+ * acting on their own account, and the audit page only shows rows attributed to
+ * the signed-in account (gate 20j). Without this the owner's own import wrote a
+ * row nobody could see — including the owner. A worker sweep passes no user and
+ * the column stays null, which is the honest answer for a batch no single account
+ * asked for.
  */
 export async function saveJobs(
   drafts: JobDraft[],
-  options: { actor?: "SYSTEM" | "USER" } = {},
+  options: { actor?: "SYSTEM" | "USER"; actorUserId?: string | null } = {},
 ): Promise<SaveJobsResult> {
   if (drafts.length === 0) {
     return { created: 0, updated: 0, total: 0, ids: [] };
@@ -308,6 +316,7 @@ export async function saveJobs(
         actor: options.actor ?? "USER",
         action: "job.import",
         entityType: "Job",
+        actorUserId: options.actorUserId ?? null,
         payload: redactDeep({
           created,
           updated,

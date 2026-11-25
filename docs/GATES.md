@@ -5129,3 +5129,114 @@ web went from 52 to 54 tests, autopilot from 21 + 1 skipped to 24 + 1 skipped.
 - No email is sent: there is no mail transport in this deployment, so "owner-visible"
   here means the webhook the app already uses for human-needed alerts plus the audit
   trail.
+
+---
+
+## Gate 46: an import is attributed to the account that made it
+
+### GATES LEDGER
+
+| Gate # | Sub-Task Name | Observable Outcome | Expected Proof | Status |
+|---|---|---|---|---|
+| 46.1 | The e2e suite runs against the current shell | a11y + a functional spec green, or the failures are real | `playwright test phase9-a11y phase3` | [MET] |
+| 46.2 | The failure is diagnosed, not worked around | The reason `job.import` never appears on /audit is named | audit page query is `actorUserId: userId`; `saveJobs` wrote no owner | [MET] |
+| 46.3 | The import names its owner | A user-initiated import writes `actorUserId` | `saveJobs({actorUserId})`; both web routes pass the signed-in id | [MET] |
+| 46.4 | Traceless batches stay traceless | A worker batch still writes `null` rather than inventing an owner | db test, `{actor:"SYSTEM"}` → `actorUserId: null` | [MET] |
+| 46.5 | The assertion is unchanged | phase 3.14 passes with the same expectation | same spec, no edits | [MET] |
+| 46.6 | Gates stay green | lint, typecheck, unit suite, e2e | real output below | [MET] |
+
+### The failure
+
+`pnpm --filter @jobpilot/web exec playwright test tests/e2e/phase9-a11y.spec.ts tests/e2e/phase3.spec.ts`
+ran 11 tests: 10 passed, one failed.
+
+```
+  1) tests/e2e/phase3.spec.ts:98:5 › gate 3.14: a pasted posting imports once, then updates in place
+    Error: expect(locator).toContainText(expected) failed
+    Locator: getByTestId('audit-table')
+    Expected substring: "job.import"
+    Received string: "AtActorActionEntityPayloadthis minuteUSERjob.fetch.failedJob{...lever returned HTTP 404...}this minuteUSERjob.fetch.failedJob{...Adzuna needs ADZUNA_APP_ID...}"
+    > 131 |   await expect(page.getByTestId("audit-table")).toContainText("job.import");
+```
+
+The spec's own steps (import once, reload, import again as already tracked) all passed; only the
+audit assertion failed. The table showed `job.fetch.failed` rows — written by the *fetch* route,
+which passes `actorUserId` — but no `job.import` row.
+
+Cause: `saveJobs` wrote its `job.import` audit row **without `actorUserId`**, on the grounds that a
+`Job` row is global content. That was true when the audit page listed everything. The current page
+(gate 20j) filters `actorUserId: userId` so one account's trail cannot show another's, so the
+owner's own import wrote a row that nobody could see — including the owner. The row existed (the
+unit test for gate 3.11 proves it); it was simply unattributable.
+
+### The fix
+
+The job row is global, but the *act* is the account's, so the row now names it:
+
+- `saveJobs(drafts, { actor, actorUserId })` writes `actorUserId` (null when absent).
+- `POST /api/jobs` (manual paste) and `POST /api/jobs/fetch` (board fetch) pass the signed-in
+  `userId` from `requireUserRequest`.
+- The worker sweep still calls `saveJobs` with only `{ actor: "SYSTEM" }`, so its rows keep
+  `actorUserId = null`. Inventing an owner for a batch no account asked for would be a lie, and it
+  is also why the account-scoped audit page correctly shows nothing for it (gate 20j).
+
+No assertion was touched: `phase3.spec.ts` is byte-for-byte the same file that failed.
+
+### Evidence
+
+```
+$ cd apps/web && pnpm exec playwright test tests/e2e/phase9-a11y.spec.ts tests/e2e/phase3.spec.ts --reporter=line
+Running 11 tests using 1 worker
+[11/11] tests\e2e\phase9-a11y.spec.ts:70:5 › gate 4.3: the skills page renders what postings ask for
+  11 passed (1.5m)
+E2E_EXIT=0
+```
+
+Covered in that run: auth wall (3.12), board validation (3.13), unreachable board (3.13b), manual
+import + dedupe + audit (3.14), import API validation (3.14b), page titles (3.2), skip link and
+current-page marker (3.6), labelled switches (3.1), autocomplete (3.3), not-found page (3.8),
+skills page (4.3).
+
+```
+$ cd packages/db && pnpm exec vitest run test/jobs.test.ts test/auditAttribution.test.ts
+ ✓ gate 3.10 > creates once, then updates the same row for a tracking-param variant 4619ms
+ ✓ gate 3.11 > writes one job.import row per batch with created/updated counts 298ms
+ ✓ gate 46 > records actorUserId, so the owner's own import is on their audit page 138ms
+ ✓ gate 46 > leaves the column null for a batch no account asked for 7ms
+ ✓ auditAttribution > has actorUserId on each owner-bearing write, or a reasoned exemption 0ms
+ ✓ auditAttribution > does not leave stale exemptions behind 0ms
+```
+
+The attribution guard is unchanged and still passes: `Job` is not an owner-bearing entity, so no
+exemption was added or removed.
+
+```
+$ pnpm lint
+LINT_EXIT=0
+
+$ pnpm typecheck
+TSC_EXIT=0
+
+$ pnpm test
+ @jobpilot/db:test        Test Files  20 passed (20)
+ @jobpilot/db:test             Tests  103 passed (103)
+ @jobpilot/web:test       Test Files  7 passed (7)
+ @jobpilot/web:test            Tests  54 passed (54)
+ @jobpilot/autopilot:test Test Files  4 passed | 1 skipped (5)
+ @jobpilot/autopilot:test      Tests  24 passed | 1 skipped (25)
+ Tasks:    8 successful, 8 total
+TEST_EXIT=0
+```
+
+### Notes and limits
+
+- The e2e run prints one transient `readSession` / "make sure your database server is running at
+  localhost:55432" error from the web server during startup: `scripts/e2e-db.mjs` drops and
+  recreates the database while Next is already connecting. It recovered on retry and failed no
+  test, but it is a real race in the harness, not a fixed bug.
+- Only the two named specs were run (phase9-a11y + phase3). The other phase suites were not, so
+  "the e2e suite is green" is not claimed — 11 tests across the a11y gates and the job-import path
+  are.
+- The fix makes a user's import visible on *their* audit page. A system fetch's `job.import` rows
+  stay unattributed and therefore invisible on every account's page; the fetch route's own
+  `job.fetch` row with `actorUserId` is what the user sees there.

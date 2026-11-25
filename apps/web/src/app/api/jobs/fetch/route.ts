@@ -44,7 +44,9 @@ export async function POST(req: Request) {
 
   try {
     const drafts = await fetchSourceJobs({ provider, token, company });
-    const saved = await saveJobs(drafts, { actor: "USER" });
+    // Gate 46: the imported rows are global, but the import is this account's
+    // action, so the job.import row names it.
+    const saved = await saveJobs(drafts, { actor: "USER", actorUserId: userId });
     await writeAudit({
       actor: "USER",
       action: "job.fetch",

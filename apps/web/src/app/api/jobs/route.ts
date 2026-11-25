@@ -54,6 +54,9 @@ export async function GET(req: Request) {
 export async function POST(req: Request) {
   const guarded = await requireUserRequest(req);
   if (guarded instanceof Response) return guarded;
+  // Gate 46: the import is this account's action, so its audit row is visible on
+  // this account's audit page and nowhere else.
+  const { userId } = guarded;
 
   let body: unknown;
   try {
@@ -83,7 +86,7 @@ export async function POST(req: Request) {
     throw error;
   }
 
-  const saved = await saveJobs([draft], { actor: "USER" });
+  const saved = await saveJobs([draft], { actor: "USER", actorUserId: userId });
 
   return NextResponse.json(
     {
