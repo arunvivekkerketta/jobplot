@@ -5596,3 +5596,94 @@ E2E_EXIT=0
   untouched, and another address lets it in immediately.
 - A deployment that sends no proxy header has no address dimension; there the account
   cap (five guesses, fifteen minutes) is the only bound, as gate 47 states.
+
+---
+
+## Gate 50: revoking another device is a step-up, signing out this one is not
+
+### GATES LEDGER
+
+| Gate # | Sub-Task Name | Observable Outcome | Expected Proof | Status |
+|---|---|---|---|---|
+| 50.1 | A foreign revoke needs the current password | No password → 403, nothing revoked, nothing audited | web test: `requireStepUp(req, "user_1", undefined)` → route returns the gate's 403, `revokeSession` not called | [MET] |
+| 50.2 | A correct password still revokes | 200 with the revoked id, audited as re-authenticated | web test: `requireStepUp` null → 200, `revokeSession` called, payload `{self:false, stepUp:true}` | [MET] |
+| 50.3 | A wrong password revokes nothing | The gate's 403 reaches the caller unchanged | web test: mocked refusal passed straight through, no revoke, no audit | [MET] |
+| 50.4 | Your own device still signs out without a password | `self: true`, step-up never called | web test: `requireStepUp` not called, payload `{self:true, stepUp:false}` | [MET] |
+| 50.5 | A token with no device id cannot claim "self" | It is treated as foreign and re-authenticates | web test with `sessionId: null` → step-up called, payload `stepUp:true` | [MET] |
+| 50.6 | Unknown ids keep answering 404 | No revocation, no audit | web test with the gate passed | [MET] |
+| 50.7 | The page collects the password | The panel asks before revoking another device, and shows the gate's message | `SessionsPanel` inline confirm form; typecheck + lint; page renders under phase9-a11y | [MET] |
+| 50.8 | Existing gates green | lint, typecheck, full suite, e2e | real output below | [MET] |
+
+### The hole
+
+`DELETE /api/sessions/:id` is owner-scoped but not re-authenticated: a stolen cookie
+could revoke every other device of the account, which signs the real owner out
+everywhere while leaving the thief's own session (the one making the call) alive. That
+is the cheapest destructive action available to a stolen session — one request per
+device, no password, no throttle.
+
+### The rule now
+
+- `targetsSelf` is `guarded.sessionId !== null && id === guarded.sessionId`. Only that
+  case skips the gate: it is "sign out this device", the caller is demonstrably holding
+  the cookie, and requiring a password to sign out would be a worse trap than the one it
+  fixes.
+- Everything else goes through `requireStepUp`, the same function the settings changes
+  use: the password is verified by `reauthenticate`, so the per-session (3) and per-address
+  (10) throttles apply, a failing attempt counts toward the account cap, a throttled
+  attempt notifies the owner (gate 45), and the refusal is returned unchanged (403 wrong
+  password, 429 throttled or locked).
+- The password travels in the DELETE body. `readPassword` reads it defensively: no body
+  (an older client, or a self-revoke) yields `undefined`, which the gate answers with its
+  403 instruction rather than a crash.
+- The audit row now records `{ self, stepUp }`, so the account's own history says which
+  revokes were re-authenticated.
+- The device panel asks for the current password inline before revoking another device
+  (`Confirm revoke` / `Cancel`), and displays the gate's message verbatim on refusal. The
+  "Sign out" button on the current device is unchanged.
+
+### Evidence
+
+```
+$ cd apps/web && pnpm exec vitest run test/sessionsRoute.test.ts
+ ✓ test/sessionsRoute.test.ts (9 tests) 11ms
+ Test Files  1 passed (1)
+      Tests  9 passed (9)
+```
+
+The four new cases, in order: step-up is required and called with the body's password
+before `revokeSession`; a refusal returns the gate's 403 with no revoke and no audit; a
+bodieless DELETE still asks (the gate is called with `undefined`); the caller's own
+session never touches the gate and audits `{self:true, stepUp:false}`; a token with no
+device id is foreign.
+
+```
+$ pnpm lint
+LINT_EXIT=0
+$ pnpm typecheck
+TSC_EXIT=0
+$ pnpm test
+ @jobpilot/core:test        Tests  57 passed (57)
+ @jobpilot/db:test        Test Files  20 passed (20)
+ @jobpilot/db:test             Tests  114 passed (114)
+ @jobpilot/web:test            Tests  64 passed (64)
+ @jobpilot/autopilot:test      Tests  24 passed | 1 skipped (25)
+TEST_EXIT=0
+
+$ cd apps/web && pnpm exec playwright test tests/e2e/phase9-a11y.spec.ts tests/e2e/phase12-auth-revocation.spec.ts tests/e2e/phase3.spec.ts --reporter=line
+  12 passed (1.4m)
+E2E_EXIT=0
+```
+
+### Limits
+
+- The gate protects the *revocation*, not the session list: a stolen cookie can still read
+  the device list (ids, addresses, last seen), which is what lets it aim at a specific
+  device. That read is deliberately not password-protected, because the owner needs it to
+  decide what to revoke.
+- Signing out the current device remains password-free by design. An attacker holding the
+  cookie can end that one session; they cannot end the others.
+- The inline confirm form was not clicked through in a real browser here: the route is
+  unit-tested, and the settings page (including this panel) renders under the phase9
+  accessibility spec. What is unverified by an automated test is the visual layout of the
+  form when it opens.
