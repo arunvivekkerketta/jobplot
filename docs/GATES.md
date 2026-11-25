@@ -4879,3 +4879,128 @@ The db suite went from 20 files / 93 tests to 20 files / 96 tests.
 - One statement, no batching: a first run against a very large table deletes in a
   single `DELETE`. Fine at this scale; a chunked sweep is a separate change if it
   ever matters.
+
+---
+
+## Gate 44: one lookup per authenticated read
+
+### GATES LEDGER
+
+| Gate # | Sub-Task Name | Observable Outcome | Expected Proof | Status |
+|---|---|---|---|---|
+| 44.1 | Both answers from one statement | A call returns the session's state and the account's `sessionVersion` together | `readSession` in `packages/db/src/index.ts`: one `$queryRaw` joining Session and User | [MET] |
+| 44.2 | The version is the account's, live | Bumping `sessionVersion` changes the next read | db test: `{state:"ACTIVE", sessionVersion:0}` then `…:1` after an increment | [MET] |
+| 44.3 | The states are unchanged | REVOKED, IDLE_EXPIRED and ABSOLUTE_EXPIRED are still reported, with the same precedence | db test across the three states plus ACTIVE | [MET] |
+| 44.4 | Another account's id is invisible | An id that is not this account's answers `null`, like an unknown id | db test, both cases | [MET] |
+| 44.5 | The touch is one conditional update | No read before the write; the "seen this minute" question is the update's predicate | `touchSession` uses `session.updateMany` with `lastSeenAt: { lte: cutoff }`; db test proves skipped and applied cases | [MET] |
+| 44.6 | The callback uses the fold | The jwt callback makes one session lookup, writes only for an accepted read, and no longer reads the user row | `apps/web/src/auth.ts`; web test asserts `readSession` once, `touchSession` not called for a refused read | [MET] |
+| 44.7 | No second implementation to drift | `sessionStatus` delegates to `readSession` | `sessionStatus` body is `(await readSession(input))?.state ?? null` | [MET] |
+| 44.8 | Existing gates green | lint, typecheck, full suite | real output below | [MET] |
+
+### What changed
+
+Every authenticated request ran the jwt callback, and it asked the database three
+or four separate questions about one thing:
+
+```
+sessionStatus           SELECT Session (state)                      1
+touchSession            SELECT Session (lastSeenAt)                 2
+touchSession            UPDATE Session … when stale                  3
+prisma.user.findUnique  SELECT User (sessionVersion)                 4
+```
+
+All four belong to one question — "may this token still act for this account?" — so
+they are now asked together:
+
+- `readSession({sessionId, userId, now})` is a single `$queryRaw` that joins `Session`
+  to `User` and returns the row's timestamps plus the account's `sessionVersion`.
+  The state is still computed by the pure `sessionState()` rule in core, so the
+  precedence (revoked > absolute > idle) did not move or get re-implemented.
+- `touchSession` is now one conditional `updateMany`: the once-a-minute rule is the
+  `lastSeenAt <= cutoff` predicate instead of a read followed by a write, so a
+  request either performs one `UPDATE` or none. Unknown ids, another account's
+  sessions, revoked sessions and recently seen rows all match nothing.
+- The jwt callback reads once, refuses on a bad state or a stale version, and only
+  then touches. The happy path is one statement instead of four, a refused read is
+  one statement instead of three, and a rejected token now writes nothing at all
+  (previously the touch happened before the version check).
+- `sessionStatus` is kept — it is the narrower API for callers that only want the
+  state — but it is now a thin wrapper over `readSession` so the two answers cannot
+  drift apart.
+
+The join is hand-written SQL because Prisma's `include` on a to-one relation issues
+its own query unless the `relationJoins` preview is enabled; this is exactly the
+case the raw path exists for, and it stays inside `packages/db` where gate 42 allows
+it.
+
+### Evidence
+
+```
+$ cd packages/db && pnpm exec tsc --noEmit -p tsconfig.json
+DB_TSC=0
+
+$ cd packages/db && pnpm exec vitest run test/sessions.test.ts
+ ✓ gate 44 > returns the session state and the account's current version together 4ms
+ ✓ gate 44 > reports the same states as sessionStatus, from that one read 270ms
+ ✓ gate 44 > answers null for an unknown id and for another account's session 5ms
+ ✓ gate 44 > touches with one conditional update that only moves a stale clock 5ms
+ ✓ gate 44 > never touches a revoked session or another account's 4ms
+ Test Files  1 passed (1)
+      Tests  14 passed (14)
+
+$ cd apps/web && pnpm exec tsc --noEmit -p tsconfig.json
+WEB_TSC=0
+
+$ cd apps/web && pnpm exec vitest run test/sessionRevocation.test.ts
+ ✓ gate 40 > accepts an active session and moves its idle clock 1ms
+ ✓ gate 40 > refuses a revoked, idle or expired session even with a valid JWT 0ms
+ ✓ gate 40 > still invalidates a token after a password change bumps the version 0ms
+ ✓ gate 40 > still invalidates a token whose account no longer exists 0ms
+ Test Files  1 passed (1)
+      Tests  13 passed (13)
+```
+
+`sessionStatus` was re-baselined in the same step: its own tests still pass, but it
+now exercises `readSession` rather than a `findFirst` of its own. Nothing was
+weakened — the state assertions are identical.
+
+Full gates:
+
+```
+$ pnpm lint
+LINT_EXIT=0
+
+$ pnpm typecheck
+TSC_EXIT=0
+
+$ pnpm test
+ @jobpilot/db:test        Test Files  20 passed (20)
+ @jobpilot/db:test             Tests  101 passed (101)
+ @jobpilot/web:test       Test Files  7 passed (7)
+ @jobpilot/web:test            Tests  52 passed (52)
+ @jobpilot/core:test      Test Files  10 passed (10)
+ @jobpilot/core:test           Tests  57 passed (57)
+ @jobpilot/sources:test        Tests  34 passed (34)
+ @jobpilot/llm:test            Tests  58 passed (58)
+ @jobpilot/apply:test          Tests  73 passed (73)
+ @jobpilot/render:test         Tests  25 passed (25)
+ @jobpilot/autopilot:test Test Files  4 passed | 1 skipped (5)
+ Tasks:    8 successful, 8 total
+TEST_EXIT=0
+```
+
+The db suite went from 20 files / 96 tests to 20 files / 101 tests.
+
+### Limits
+
+- The round-trip count is structural, not benchmarked: `readSession` is one
+  `$queryRaw` and `touchSession` is one `updateMany`, and the web test asserts the
+  callback calls `readSession` exactly once. No latency measurement was taken, and
+  none is claimed.
+- The join assumes the Prisma column names (`"Session"."userId"`, `"User"."sessionVersion"`).
+  A schema rename that keeps the model field name would need this SQL updated; the
+  db tests fail loudly if it is wrong, which is what caught nothing here — the
+  columns already match.
+- `readSession` returns the version from the same statement, so a concurrent bump
+  between the read and the touch (microseconds) is not re-checked. The next request
+  sees it; the previous behaviour had the same window, one query wider.

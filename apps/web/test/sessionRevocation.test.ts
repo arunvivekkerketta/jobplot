@@ -2,10 +2,9 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const state = vi.hoisted(() => ({
   config: null as unknown,
-  findUnique: vi.fn(),
   signInWithPassword: vi.fn(),
   createSession: vi.fn(),
-  sessionStatus: vi.fn(),
+  readSession: vi.fn(),
   touchSession: vi.fn(),
 }));
 
@@ -17,13 +16,14 @@ vi.mock("next-auth", () => ({
 }));
 
 vi.mock("@jobpilot/db", () => ({
-  prisma: { user: { findUnique: state.findUnique } },
   // Gate 37: sign-in is one atomic call in the data layer; the route only maps
   // its result onto the Auth.js user.
   signInWithPassword: state.signInWithPassword,
   // Gate 40: each sign-in opens a session row and every read checks it.
   createSession: state.createSession,
-  sessionStatus: state.sessionStatus,
+  // Gate 44: the session's state and the account's version come from one lookup,
+  // so the read no longer reaches for the user row itself.
+  readSession: state.readSession,
   touchSession: state.touchSession,
 }));
 
@@ -82,10 +82,9 @@ function signInRequest(): Request {
 const ACTIVE_TOKEN = { uid: "user_1", sv: 4, sid: "sess_1" };
 
 beforeEach(() => {
-  state.findUnique.mockReset();
   state.signInWithPassword.mockReset();
   state.createSession.mockReset();
-  state.sessionStatus.mockReset();
+  state.readSession.mockReset();
   state.touchSession.mockReset();
 });
 
@@ -103,37 +102,34 @@ describe("gate 40: a token names one session, and every read checks it", () => {
 
     expect(token).toMatchObject({ uid: "user_1", sv: 4, sid: "sess_1" });
     // Sign-in does not look the session up: it was just created.
-    expect(state.sessionStatus).not.toHaveBeenCalled();
+    expect(state.readSession).not.toHaveBeenCalled();
   });
 
   it("accepts an active session and moves its idle clock", async () => {
-    state.sessionStatus.mockResolvedValue("ACTIVE");
-    state.findUnique.mockResolvedValue({ sessionVersion: 4 });
+    state.readSession.mockResolvedValue({ state: "ACTIVE", sessionVersion: 4 });
     state.touchSession.mockResolvedValue(true);
 
     const token = await jwtCallback()({ token: { ...ACTIVE_TOKEN } });
 
     expect(token).not.toBeNull();
-    expect(state.sessionStatus).toHaveBeenCalledWith({ sessionId: "sess_1", userId: "user_1" });
+    // Gate 44: one lookup answers the state and the version together.
+    expect(state.readSession).toHaveBeenCalledTimes(1);
+    expect(state.readSession).toHaveBeenCalledWith({ sessionId: "sess_1", userId: "user_1" });
     expect(state.touchSession).toHaveBeenCalledWith({ sessionId: "sess_1", userId: "user_1" });
-    expect(state.findUnique).toHaveBeenCalledWith({
-      where: { id: "user_1" },
-      select: { sessionVersion: true },
-    });
   });
 
   it("refuses a revoked, idle or expired session even with a valid JWT", async () => {
     for (const status of ["REVOKED", "IDLE_EXPIRED", "ABSOLUTE_EXPIRED"] as const) {
-      state.sessionStatus.mockResolvedValue(status);
+      state.readSession.mockResolvedValue({ state: status, sessionVersion: 4 });
       await expect(jwtCallback()({ token: { ...ACTIVE_TOKEN } })).resolves.toBeNull();
     }
 
-    expect(state.findUnique).not.toHaveBeenCalled();
+    // A refused read never writes.
     expect(state.touchSession).not.toHaveBeenCalled();
   });
 
   it("refuses a session id that is not this account's, exactly like an unknown one", async () => {
-    state.sessionStatus.mockResolvedValue(null);
+    state.readSession.mockResolvedValue(null);
 
     await expect(jwtCallback()({ token: { ...ACTIVE_TOKEN } })).resolves.toBeNull();
     expect(state.touchSession).not.toHaveBeenCalled();
@@ -143,31 +139,33 @@ describe("gate 40: a token names one session, and every read checks it", () => {
     // Gate 40 ships with a one-time sign-in: a token with no session row has no
     // device to check and cannot be revoked individually.
     await expect(jwtCallback()({ token: { uid: "user_1", sv: 4 } })).resolves.toBeNull();
-    expect(state.sessionStatus).not.toHaveBeenCalled();
+    expect(state.readSession).not.toHaveBeenCalled();
   });
 
   it("refuses a token that names no account", async () => {
     await expect(jwtCallback()({ token: { sv: 4, sid: "sess_1" } })).resolves.toBeNull();
-    expect(state.sessionStatus).not.toHaveBeenCalled();
+    expect(state.readSession).not.toHaveBeenCalled();
   });
 
   it("still invalidates a token after a password change bumps the version", async () => {
-    state.sessionStatus.mockResolvedValue("ACTIVE");
-    state.findUnique.mockResolvedValue({ sessionVersion: 5 });
+    state.readSession.mockResolvedValue({ state: "ACTIVE", sessionVersion: 5 });
 
     await expect(jwtCallback()({ token: { ...ACTIVE_TOKEN } })).resolves.toBeNull();
+    // The session is alive but the token is stale: nothing should be written for it.
+    expect(state.touchSession).not.toHaveBeenCalled();
   });
 
   it("still invalidates a token whose account no longer exists", async () => {
-    state.sessionStatus.mockResolvedValue("ACTIVE");
-    state.findUnique.mockResolvedValue(null);
+    // The lookup joins the account in, so a missing user answers like no session:
+    // there is no version to match the token against.
+    state.readSession.mockResolvedValue(null);
 
     await expect(jwtCallback()({ token: { ...ACTIVE_TOKEN } })).resolves.toBeNull();
+    expect(state.touchSession).not.toHaveBeenCalled();
   });
 
   it("treats a pre-versioning token as version 0 so existing sign-ins survive", async () => {
-    state.sessionStatus.mockResolvedValue("ACTIVE");
-    state.findUnique.mockResolvedValue({ sessionVersion: 0 });
+    state.readSession.mockResolvedValue({ state: "ACTIVE", sessionVersion: 0 });
     state.touchSession.mockResolvedValue(false);
 
     await expect(

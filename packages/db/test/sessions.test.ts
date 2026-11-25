@@ -13,6 +13,7 @@ import {
   listSessions,
   prisma,
   pruneSessions,
+  readSession,
   revokeSession,
   sessionStatus,
   sweepExpiredSessions,
@@ -261,5 +262,110 @@ describe("gate 43: the retention sweep runs, and collects only what cannot authe
     // Inside the tick handler, and ahead of the autopilot run it hosts.
     expect(sweepAt).toBeGreaterThan(tickAt);
     expect(sweepAt).toBeLessThan(runAt);
+  });
+});
+
+describe("gate 44: one read answers both questions a request asks", () => {
+  it("returns the session state and the account's current version together", async () => {
+    const userId = await makeUser();
+    const session = await createSession({ userId, now: T0 });
+
+    expect(await readSession({ sessionId: session.id, userId, now: minutes(1) })).toEqual({
+      state: "ACTIVE",
+      sessionVersion: 0,
+    });
+
+    // The version is read from the account, not copied onto the session: bumping
+    // it — which is what a password change does — shows on the very next read.
+    await prisma.user.update({
+      where: { id: userId },
+      data: { sessionVersion: { increment: 1 } },
+    });
+    expect(await readSession({ sessionId: session.id, userId, now: minutes(1) })).toEqual({
+      state: "ACTIVE",
+      sessionVersion: 1,
+    });
+  });
+
+  it("reports the same states as sessionStatus, from that one read", async () => {
+    const userId = await makeUser();
+    const session = await createSession({ userId, now: T0 });
+    const deadline = session.expiresAt;
+
+    // Nothing seen since creation: idle past the window.
+    expect((await readSession({ sessionId: session.id, userId, now: minutes(31) }))?.state).toBe(
+      "IDLE_EXPIRED",
+    );
+
+    // Used two minutes before the deadline: still active, because the idle clock
+    // is what expired, not the absolute one.
+    expect(
+      await touchSession({
+        sessionId: session.id,
+        userId,
+        now: new Date(deadline.getTime() - 2 * 60_000),
+      }),
+    ).toBe(true);
+    expect(
+      (await readSession({ sessionId: session.id, userId, now: new Date(deadline.getTime() - 1_000) }))
+        ?.state,
+    ).toBe("ACTIVE");
+
+    // The absolute deadline wins however recent the use was.
+    expect((await readSession({ sessionId: session.id, userId, now: deadline }))?.state).toBe(
+      "ABSOLUTE_EXPIRED",
+    );
+
+    await revokeSession({ sessionId: session.id, userId, now: minutes(32) });
+    expect((await readSession({ sessionId: session.id, userId, now: minutes(33) }))?.state).toBe(
+      "REVOKED",
+    );
+  });
+
+  it("answers null for an unknown id and for another account's session", async () => {
+    const userId = await makeUser();
+    const other = await makeUser("other");
+    const session = await createSession({ userId, now: T0 });
+
+    expect(await readSession({ sessionId: session.id, userId: other, now: minutes(1) })).toBeNull();
+    expect(
+      await readSession({ sessionId: "no-such-session", userId, now: minutes(1) }),
+    ).toBeNull();
+  });
+
+  it("touches with one conditional update that only moves a stale clock", async () => {
+    const userId = await makeUser();
+    const session = await createSession({ userId, now: T0 });
+    const lastSeenAt = async (): Promise<Date> => {
+      const row = await prisma.session.findUnique({
+        where: { id: session.id },
+        select: { lastSeenAt: true },
+      });
+      if (!row) throw new Error("session disappeared");
+      return row.lastSeenAt;
+    };
+
+    // Inside the once-a-minute window: the predicate matches nothing, so the write
+    // is skipped and the stored clock is untouched.
+    expect(await touchSession({ sessionId: session.id, userId, now: minutes(0.5) })).toBe(false);
+    expect((await lastSeenAt()).getTime()).toBe(T0.getTime());
+
+    expect(await touchSession({ sessionId: session.id, userId, now: minutes(2) })).toBe(true);
+    expect((await lastSeenAt()).getTime()).toBe(minutes(2).getTime());
+
+    // And again immediately: the row was just seen, so nothing is written.
+    expect(await touchSession({ sessionId: session.id, userId, now: minutes(2.5) })).toBe(false);
+    expect((await lastSeenAt()).getTime()).toBe(minutes(2).getTime());
+  });
+
+  it("never touches a revoked session or another account's", async () => {
+    const userId = await makeUser();
+    const other = await makeUser("other");
+    const session = await createSession({ userId, now: T0 });
+
+    expect(await touchSession({ sessionId: session.id, userId: other, now: minutes(5) })).toBe(false);
+
+    await revokeSession({ sessionId: session.id, userId, now: minutes(5) });
+    expect(await touchSession({ sessionId: session.id, userId, now: minutes(6) })).toBe(false);
   });
 });

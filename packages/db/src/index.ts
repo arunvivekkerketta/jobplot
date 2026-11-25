@@ -12,9 +12,9 @@ import {
   isLoginLocked,
   loginThrottleScope,
   SESSION_RETENTION_DAYS,
+  SESSION_TOUCH_INTERVAL_SECONDS,
   sessionExpiryFrom,
   sessionState,
-  shouldTouchSession,
   stepUpThrottleScope,
   type JsonResumeProfile,
   type LoginThrottleScope,
@@ -1069,29 +1069,91 @@ export async function sessionStatus(input: {
   userId: string;
   now?: Date;
 }): Promise<SessionState | null> {
-  const row = await prisma.session.findFirst({
-    where: { id: input.sessionId, userId: input.userId },
-    select: { createdAt: true, lastSeenAt: true, expiresAt: true, revokedAt: true },
-  });
-  if (!row) return null;
-  return sessionState({ now: input.now ?? new Date(), ...row });
+  // Asked through the same lookup the request path uses, so the two answers cannot
+  // drift apart. Callers that also need the account's version use `readSession`
+  // directly and skip this second call entirely.
+  return (await readSession(input))?.state ?? null;
 }
 
-/** Moves `lastSeenAt` forward, at most once a minute (see `shouldTouchSession`). */
+/**
+ * Whether this session may still be used, and the account's current
+ * `sessionVersion`, in one statement (gate 44).
+ *
+ * An authenticated read needs both answers on every request: the session row says
+ * whether the device was revoked or timed out, the version says whether a password
+ * change or reset has invalidated the token that named it. Asking for them as two
+ * queries meant the common case — a healthy session — paid for the round trips
+ * three times over, which is the dominant cost of serving a page.
+ *
+ * The join is written as SQL because that is the only way to get the session row
+ * and the account column back from one statement: Prisma's `include` on a to-one
+ * relation issues its own query unless the `relationJoins` preview is enabled. The
+ * two tables share `userId`, so the join costs nothing the row lookup did not
+ * already do.
+ *
+ * Returns null when the id names no session of this account — which is also what
+ * an id belonging to somebody else answers, and what a missing account answers
+ * (the inner join drops the row).
+ */
+export interface SessionCheck {
+  state: SessionState;
+  sessionVersion: number;
+}
+
+export async function readSession(input: {
+  sessionId: string;
+  userId: string;
+  now?: Date;
+}): Promise<SessionCheck | null> {
+  const [row] = await prisma.$queryRaw<
+    Array<{
+      createdAt: Date;
+      lastSeenAt: Date;
+      expiresAt: Date;
+      revokedAt: Date | null;
+      sessionVersion: number;
+    }>
+  >`SELECT s."createdAt", s."lastSeenAt", s."expiresAt", s."revokedAt", u."sessionVersion"
+      FROM "Session" s
+      JOIN "User" u ON u."id" = s."userId"
+     WHERE s."id" = ${input.sessionId} AND s."userId" = ${input.userId}`;
+
+  if (!row) return null;
+  return {
+    state: sessionState({
+      now: input.now ?? new Date(),
+      createdAt: row.createdAt,
+      lastSeenAt: row.lastSeenAt,
+      expiresAt: row.expiresAt,
+      revokedAt: row.revokedAt,
+    }),
+    sessionVersion: row.sessionVersion,
+  };
+}
+
+/**
+ * Moves `lastSeenAt` forward, at most once a minute (see `shouldTouchSession`).
+ *
+ * One conditional update, not a read followed by a write (gate 44): the "was this
+ * row seen recently enough to skip" question is the `lastSeenAt <= cutoff`
+ * predicate, so the database answers it while it writes. A row that is unknown,
+ * belongs to another account, is revoked or was already touched inside the window
+ * matches nothing and returns false.
+ */
 export async function touchSession(input: {
   sessionId: string;
   userId: string;
   now?: Date;
 }): Promise<boolean> {
   const now = input.now ?? new Date();
-  const row = await prisma.session.findFirst({
-    where: { id: input.sessionId, userId: input.userId, revokedAt: null },
-    select: { lastSeenAt: true },
-  });
-  if (!row || !shouldTouchSession(row.lastSeenAt, now)) return false;
-
+  const cutoff = new Date(now.getTime() - SESSION_TOUCH_INTERVAL_SECONDS * 1000);
   const updated = await prisma.session.updateMany({
-    where: { id: input.sessionId, userId: input.userId, revokedAt: null },
+    where: {
+      id: input.sessionId,
+      userId: input.userId,
+      revokedAt: null,
+      lastSeenAt: { lte: cutoff },
+    },
     data: { lastSeenAt: now },
   });
   return updated.count === 1;

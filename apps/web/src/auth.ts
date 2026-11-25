@@ -2,8 +2,7 @@ import NextAuth from "next-auth";
 import Credentials from "next-auth/providers/credentials";
 import {
   createSession,
-  prisma,
-  sessionStatus,
+  readSession,
   signInWithPassword,
   touchSession,
 } from "@jobpilot/db";
@@ -82,23 +81,24 @@ export const { handlers, auth, signIn, signOut } = NextAuth({
       // before per-session revocation names no device that could be checked.
       if (!uid || !sid) return null;
 
-      // Per-device revocation and both timeouts are enforced here, on every read,
-      // so a killed device stops working immediately instead of when its JWT
-      // happens to expire. `touchSession` moves the idle clock at most once a
-      // minute, so a busy session is not a write on every request.
-      const state = await sessionStatus({ sessionId: sid, userId: uid });
-      if (state !== "ACTIVE") return null;
-      await touchSession({ sessionId: sid, userId: uid });
+      // Per-device revocation, both timeouts and the account's session version are
+      // enforced here, on every read, so a killed device or a bumped version stops
+      // working immediately instead of when its JWT happens to expire. Gate 44:
+      // that is one lookup — the session row and the account's version come from a
+      // single statement — instead of a status read, a version read and a touch
+      // read per request.
+      //
+      // Returning null makes Auth.js clear the cookie and answer with no session
+      // (server-side revocation, not a client hint).
+      const check = await readSession({ sessionId: sid, userId: uid });
+      if (!check || check.state !== "ACTIVE") return null;
 
-      // JWTs are stateless, so the only way to revoke one is to ask the database
-      // on every session read. Returning null makes Auth.js clear the cookie and
-      // answer with no session (server-side revocation, not a client hint).
-      const current = await prisma.user.findUnique({
-        where: { id: uid },
-        select: { sessionVersion: true },
-      });
       const version = typeof token.sv === "number" ? token.sv : 0;
-      if (!current || current.sessionVersion !== version) return null;
+      if (check.sessionVersion !== version) return null;
+
+      // Only an accepted read moves the idle clock, and that is one conditional
+      // update: nothing is written when the row was already seen this minute.
+      await touchSession({ sessionId: sid, userId: uid });
       return token;
     },
     async session({ session, token }) {
