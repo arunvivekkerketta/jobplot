@@ -5004,3 +5004,128 @@ The db suite went from 20 files / 96 tests to 20 files / 101 tests.
 - `readSession` returns the version from the same statement, so a concurrent bump
   between the read and the touch (microseconds) is not re-checked. The next request
   sees it; the previous behaviour had the same window, one query wider.
+
+---
+
+## Gate 45: a throttled step-up is told to the owner
+
+### GATES LEDGER
+
+| Gate # | Sub-Task Name | Observable Outcome | Expected Proof | Status |
+|---|---|---|---|---|
+| 45.1 | The message is a rule in core | The alert names which limit fired and how long it lasts, and nothing else | `formatStepUpThrottled` in `packages/core/src/notify.ts` | [MET] |
+| 45.2 | One delivery path | The alert uses the same https-only webhook and audit shape as the human-needed notification | `deliver()` in `packages/autopilot/src/notify.ts`, shared by both | [MET] |
+| 45.3 | It is reachable from the app | `notifyStepUpThrottled` is part of the package's public surface | re-export in `packages/autopilot/src/index.ts`; web typecheck | [MET] |
+| 45.4 | A throttled step-up notifies | Both scopes notify before the 429 goes out, with the scope and the wait | `apps/web/src/lib/step-up.ts`; web test: `{scope:"SESSION"|"IP", retryAfterMinutes:15}` | [MET] |
+| 45.5 | The attempt is recorded | Delivery is audited as `auth.reauthenticate.notified` with a code | web test: the passed `audit` callback writes that row | [MET] |
+| 45.6 | No over-notifying | A wrong password and the account lock do not page the owner | web test: `notifyStepUpThrottled` not called | [MET] |
+| 45.7 | The refusal stands without the alert | A failing notification still answers 429 with `Retry-After` | web test: rejection logged, 429 returned | [MET] |
+| 45.8 | No personal data in the message | The text carries no address, email, cookie or session id | autopilot test: body has neither `203.0.113` nor `@` | [MET] |
+| 45.9 | Existing gates green | lint, typecheck, full suite | real output below | [MET] |
+
+### What changed
+
+Gate 39 stopped a stolen cookie from spending the owner's failure budget: three
+wrong step-ups refuse that session, a larger allowance refuses the address, and the
+account lock stays as the last resort. What it did not do is tell anyone. The
+attempt wrote an `auth.reauthenticate.throttled` audit row — which is read by
+whoever opens the audit page, i.e. not the person being protected, and least of all
+while somebody else is holding their session.
+
+A throttled step-up is precisely the signal that matters: nothing was submitted,
+nothing was changed, and the only thing that happened is that someone repeatedly
+failed the owner's password from inside a live session.
+
+- `formatStepUpThrottled({scope, retryAfterMinutes})` in core makes the message a
+  testable rule. It names which limit fired and how long it lasts, and says what to
+  do ("change your password and sign out every device") — no address, no email, no
+  cookie, no session id.
+- `deliver()` in the autopilot notification module is now shared by
+  `notifyHumanNeeded` and the new `notifyStepUpThrottled`, so the https-only rule,
+  the timeout, the optional webhook and the audit shape cannot drift between them.
+- `requireStepUp` notifies on `THROTTLED` before returning its 429, through
+  `writeAudit` as `auth.reauthenticate.notified` with the delivered/reason code.
+  The refusal is decided and returned even if the audit write or the webhook fails;
+  that failure is logged, never turned into a 500 or a pass.
+- Notifications are for the two throttles only. A single wrong password already
+  answers 403 and the account lock answers 429 — neither means "somebody is holding
+  your session", so neither pages the owner.
+
+### Evidence
+
+```
+$ cd packages/autopilot && pnpm exec tsc --noEmit -p tsconfig.json
+AUTOPILOT_TSC=0
+
+$ cd packages/autopilot && pnpm exec vitest run test/notify.test.ts
+ ✓ gate 45 > posts which limit fired and how long it lasts, with no address or identifier 0ms
+ ✓ gate 45 > records the attempt under its own code when no webhook is configured 0ms
+ ✓ gate 45 > refuses an http endpoint instead of sending in clear text 1ms
+ ✓ gate 4.5 > posts the reason and never personal data 0ms
+ ✓ gate 4.5 > refuses an http endpoint instead of sending in clear text 0ms
+ ✓ gate 4.5 > records the row when no webhook is configured 0ms
+ ✓ gate 4.5 > gives up inside the timeout when the webhook never answers 101ms
+ ✓ gate 4.5 > delivers a batch in one round trip, not one per posting 158ms
+ ✓ gate 4.5 > records a failed delivery without throwing 1ms
+ Test Files  1 passed (1)
+      Tests  9 passed (9)
+
+$ cd apps/web && pnpm exec tsc --noEmit -p tsconfig.json
+WEB_TSC=0
+
+$ cd apps/web && pnpm exec vitest run test/stepUp.test.ts
+ ✓ settings step-up > answers 429 for a throttled session or address, and writes nothing 2ms
+ ✓ settings step-up > does not notify the owner for a wrong password or an account lock 0ms
+ ✓ settings step-up > still refuses with 429 when the notification itself fails 1ms
+ ✓ portal unlock step-up > requires a password to unlock but not to lock 0ms
+ Test Files  1 passed (1)
+      Tests  9 passed (9)
+```
+
+The `notifyHumanNeeded` cases are unchanged and still pass after the delivery
+refactor: the audit shape (`delivered`, `status`/`reason`, `code`) and the
+https-only rule were moved, not altered.
+
+Full gates:
+
+```
+$ pnpm lint
+LINT_EXIT=0
+
+$ pnpm typecheck
+TSC_EXIT=0
+
+$ pnpm test
+ @jobpilot/db:test        Test Files  20 passed (20)
+ @jobpilot/db:test             Tests  101 passed (101)
+ @jobpilot/web:test       Test Files  7 passed (7)
+ @jobpilot/web:test            Tests  54 passed (54)
+ @jobpilot/core:test      Test Files  10 passed (10)
+ @jobpilot/core:test           Tests  57 passed (57)
+ @jobpilot/sources:test        Tests  34 passed (34)
+ @jobpilot/llm:test            Tests  58 passed (58)
+ @jobpilot/apply:test          Tests  73 passed (73)
+ @jobpilot/render:test         Tests  25 passed (25)
+ @jobpilot/autopilot:test Test Files  4 passed | 1 skipped (5)
+ @jobpilot/autopilot:test      Tests  24 passed | 1 skipped (25)
+ Tasks:    8 successful, 8 total
+TEST_EXIT=0
+```
+
+web went from 52 to 54 tests, autopilot from 21 + 1 skipped to 24 + 1 skipped.
+
+### Limits
+
+- Delivery depends on `NOTIFY_WEBHOOK_URL`. With no webhook configured — which is
+  the default deployment — the owner still learns nothing actively; the audit row
+  records `NOT_CONFIGURED` and the throttle still refuses. Wiring an email or in-app
+  inbox is a separate channel decision, not a code path in this change.
+- The notification is awaited before the 429. A webhook that stalls costs the
+  refusal up to the 5s timeout. It is bounded and only on the throttled path, and
+  awaiting keeps the audit deterministic, but it is a real latency on that path.
+- Only the step-up throttles notify. The account lock — an attack spread over enough
+  sessions and addresses to reach the five-failure cap — is still silent apart from
+  its audit rows; that is the obvious follow-up, and it was not part of this request.
+- No email is sent: there is no mail transport in this deployment, so "owner-visible"
+  here means the webhook the app already uses for human-needed alerts plus the audit
+  trail.

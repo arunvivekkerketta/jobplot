@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
 import { LOGIN_FAILURE_WINDOW_MINUTES } from "@jobpilot/core";
-import { reauthenticate } from "@jobpilot/db";
+import { notifyStepUpThrottled } from "@jobpilot/autopilot";
+import { reauthenticate, writeAudit } from "@jobpilot/db";
 import { clientIp } from "@/lib/client-ip";
 import { sessionKeyFor } from "@/lib/session-key";
 
@@ -38,6 +39,40 @@ export async function requireStepUp(
   if (result.status === "OK") return null;
 
   if (result.status === "THROTTLED") {
+    // Gate 45: a throttled step-up is the one signal that somebody is holding a
+    // session and guessing the password — the data layer already refuses them, so
+    // without this the owner is silently protected and never told. The owner is
+    // told with codes only (no address, no cookie, no email, I7), and the delivery
+    // attempt is audited like every other notification.
+    //
+    // The refusal stands even if the alert cannot be recorded or delivered: the
+    // throttle is the security decision, and a webhook problem must not turn a
+    // 429 into a 500 or, worse, into a pass.
+    try {
+      await notifyStepUpThrottled(
+        {
+          scope: result.scope,
+          retryAfterMinutes: Math.max(1, Math.round(result.retryAfterSeconds / 60)),
+        },
+        {
+          audit: async (payload) =>
+            writeAudit({
+              actor: "SYSTEM",
+              action: "auth.reauthenticate.notified",
+              entityType: "User",
+              entityId: userId,
+              actorUserId: userId,
+              payload,
+            }),
+        },
+      );
+    } catch (error) {
+      console.error(
+        "[step-up] could not notify the owner:",
+        error instanceof Error ? error.message : "unknown error",
+      );
+    }
+
     return NextResponse.json(
       {
         error:

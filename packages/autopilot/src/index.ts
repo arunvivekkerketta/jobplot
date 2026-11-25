@@ -17,6 +17,11 @@ import {
 } from "@jobpilot/apply";
 import { startOfDayInZone, type JsonResumeProfile, type NotifyInput } from "@jobpilot/core";
 import { notifyHumanNeeded } from "./notify.js";
+
+// The notification channel is used by the web app too (a throttled step-up tells
+// the owner, gate 45), so it is part of the package's public surface.
+export { notifyHumanNeeded, notifyStepUpThrottled } from "./notify.js";
+export type { NotifyDeps } from "./notify.js";
 import {
   CLAIM_STALE_MS,
   approvedCoPilotByPortal,

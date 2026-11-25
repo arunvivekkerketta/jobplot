@@ -8,6 +8,7 @@ const state = vi.hoisted(() => ({
   settingsUpdate: vi.fn(),
   writeAudit: vi.fn(),
   updatePortal: vi.fn(),
+  notifyStepUpThrottled: vi.fn(),
 }));
 
 vi.mock("@/lib/guard", () => ({ requireUserRequest: state.requireUserRequest }));
@@ -22,6 +23,8 @@ vi.mock("@jobpilot/autopilot", () => ({
   loadAutopilotStatus: vi.fn(),
   runScheduledTick: vi.fn(),
   updatePortal: state.updatePortal,
+  // Gate 45: a throttled step-up tells the owner.
+  notifyStepUpThrottled: state.notifyStepUpThrottled,
 }));
 vi.mock("@jobpilot/db", () => ({
   reauthenticate: state.reauthenticate,
@@ -93,6 +96,12 @@ describe("settings step-up", () => {
   });
 
   it("answers 429 for a throttled session or address, and writes nothing", async () => {
+    // Gate 45: the notification records its delivery attempt through this audit
+    // callback, which is the same writeAudit the route uses.
+    state.notifyStepUpThrottled.mockImplementation(
+      async (_input: unknown, deps: { audit: (p: Record<string, unknown>) => Promise<void> }) =>
+        deps.audit({ delivered: false, reason: "NOT_CONFIGURED", code: "STEP_UP_THROTTLED_SESSION" }),
+    );
     state.reauthenticate.mockResolvedValueOnce({
       status: "THROTTLED",
       scope: "SESSION",
@@ -105,6 +114,20 @@ describe("settings step-up", () => {
     expect(sessionThrottled.headers.get("retry-after")).toBe("900");
     expect(sessionThrottled.headers.get("cache-control")).toBe("no-store");
     expect(state.settingsUpdate).not.toHaveBeenCalled();
+
+    // Gate 45: the owner is told, with the scope and the wait, not with an address.
+    expect(state.notifyStepUpThrottled).toHaveBeenCalledWith(
+      { scope: "SESSION", retryAfterMinutes: 15 },
+      { audit: expect.any(Function) },
+    );
+    expect(state.writeAudit).toHaveBeenCalledWith({
+      actor: "SYSTEM",
+      action: "auth.reauthenticate.notified",
+      entityType: "User",
+      entityId: "user_1",
+      actorUserId: "user_1",
+      payload: { delivered: false, reason: "NOT_CONFIGURED", code: "STEP_UP_THROTTLED_SESSION" },
+    });
 
     state.reauthenticate.mockResolvedValueOnce({
       status: "THROTTLED",
@@ -121,6 +144,42 @@ describe("settings step-up", () => {
     expect(ipThrottled.status).toBe(429);
     expect(ipThrottled.headers.get("retry-after")).toBe("900");
     expect(state.updatePortal).not.toHaveBeenCalled();
+    expect(state.notifyStepUpThrottled).toHaveBeenLastCalledWith(
+      { scope: "IP", retryAfterMinutes: 15 },
+      { audit: expect.any(Function) },
+    );
+  });
+
+  it("does not notify the owner for a wrong password or an account lock", async () => {
+    // Only the two step-up throttles mean "somebody is holding this session"; a
+    // single wrong password and the account lock already have their own answers.
+    state.reauthenticate.mockResolvedValueOnce({ status: "WRONG_PASSWORD" });
+    await updateSettings(
+      request("/api/settings", { allowSubmit: true, currentPassword: "nope" }),
+    );
+    state.reauthenticate.mockResolvedValueOnce({ status: "LOCKED" });
+    await updateSettings(
+      request("/api/settings", { allowSubmit: true, currentPassword: "nope" }),
+    );
+
+    expect(state.notifyStepUpThrottled).not.toHaveBeenCalled();
+  });
+
+  it("still refuses with 429 when the notification itself fails", async () => {
+    state.notifyStepUpThrottled.mockRejectedValueOnce(new Error("audit unavailable"));
+    state.reauthenticate.mockResolvedValueOnce({
+      status: "THROTTLED",
+      scope: "SESSION",
+      retryAfterSeconds: 900,
+    });
+
+    const response = await updateSettings(
+      request("/api/settings", { allowSubmit: true, currentPassword: "nope" }),
+    );
+
+    expect(response.status).toBe(429);
+    expect(response.headers.get("retry-after")).toBe("900");
+    expect(state.settingsUpdate).not.toHaveBeenCalled();
   });
 
   it("passes a hashed session key and the client address into the check", async () => {

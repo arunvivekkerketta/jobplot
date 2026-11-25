@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { notifyHumanNeeded } from "../src/notify.js";
+import { notifyHumanNeeded, notifyStepUpThrottled } from "../src/notify.js";
 
 const posting = {
   title: "Backend Engineer",
@@ -12,6 +12,58 @@ function collector() {
   const rows: Record<string, unknown>[] = [];
   return { rows, audit: async (payload: Record<string, unknown>) => void rows.push(payload) };
 }
+
+describe("gate 45: a throttled step-up is announced to the owner", () => {
+  it("posts which limit fired and how long it lasts, with no address or identifier", async () => {
+    const bodies: string[] = [];
+    const fetchImpl = (async (_url: string, init?: RequestInit) => {
+      bodies.push(String(init?.body ?? ""));
+      return new Response(null, { status: 204 });
+    }) as unknown as typeof fetch;
+    const { rows, audit } = collector();
+
+    await notifyStepUpThrottled(
+      { scope: "SESSION", retryAfterMinutes: 15 },
+      { fetchImpl, url: "https://hooks.example.invalid/jobpilot", audit },
+    );
+
+    expect(bodies).toHaveLength(1);
+    expect(bodies[0]).toContain("paused repeated password attempts");
+    expect(bodies[0]).toContain("15 minutes");
+    // The owner learns that it happened, not where from: the address stays in the
+    // audit trail (I7).
+    expect(bodies[0]).not.toContain("203.0.113");
+    expect(bodies[0]).not.toContain("@");
+    expect(rows.at(-1)).toMatchObject({
+      delivered: true,
+      status: 204,
+      code: "STEP_UP_THROTTLED_SESSION",
+    });
+  });
+
+  it("records the attempt under its own code when no webhook is configured", async () => {
+    const { rows, audit } = collector();
+    await notifyStepUpThrottled({ scope: "IP", retryAfterMinutes: 15 }, { url: "", audit });
+    expect(rows.at(-1)).toMatchObject({
+      delivered: false,
+      reason: "NOT_CONFIGURED",
+      code: "STEP_UP_THROTTLED_IP",
+    });
+  });
+
+  it("refuses an http endpoint instead of sending in clear text", async () => {
+    const fetchImpl = vi.fn();
+    const { rows, audit } = collector();
+
+    await notifyStepUpThrottled(
+      { scope: "IP", retryAfterMinutes: 15 },
+      { fetchImpl: fetchImpl as unknown as typeof fetch, url: "http://hooks.example.invalid/x", audit },
+    );
+
+    expect(fetchImpl).not.toHaveBeenCalled();
+    expect(rows.at(-1)).toMatchObject({ delivered: false, reason: "INSECURE_URL" });
+  });
+});
 
 describe("gate 4.5: a human-needed stop is announced once, with codes only (M6)", () => {
   it("posts the reason and never personal data", async () => {
