@@ -35,7 +35,9 @@ async function makeUser(label: string): Promise<string> {
 }
 
 afterAll(async () => {
-  await prisma.application.deleteMany({ where: { jobId: { in: jobIds } } });
+  await prisma.application.deleteMany({
+    where: { jobId: { in: jobIds }, userId: { in: userIds } },
+  });
   // Audit rows are append-only now: cleanup leaves them in place.
   await prisma.answerBankEntry.deleteMany({ where: { userId: { in: userIds } } });
   await prisma.profile.deleteMany({ where: { userId: { in: userIds } } });

@@ -46,9 +46,16 @@ async function makeApplication(userId: string): Promise<string> {
 
 afterAll(async () => {
   await prisma.applicationEvent.deleteMany({
-    where: { application: { job: { canonicalUrl: { contains: stamp } } } },
+    where: {
+      application: {
+        job: { canonicalUrl: { contains: stamp } },
+        userId: { in: userIds },
+      },
+    },
   });
-  await prisma.application.deleteMany({ where: { job: { canonicalUrl: { contains: stamp } } } });
+  await prisma.application.deleteMany({
+    where: { job: { canonicalUrl: { contains: stamp } }, userId: { in: userIds } },
+  });
   await prisma.job.deleteMany({ where: { canonicalUrl: { contains: stamp } } });
   // Audit rows are append-only now: cleanup leaves them in place.
   await prisma.user.deleteMany({ where: { id: { in: userIds } } });

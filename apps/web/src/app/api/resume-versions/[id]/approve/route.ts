@@ -27,7 +27,10 @@ export async function POST(
     return NextResponse.json({ error: "Unknown resume version" }, { status: 404 });
   }
 
-  const approved = await approveResumeVersion(version.id);
+  const approved = await approveResumeVersion({ id: version.id, userId });
+  if (!approved) {
+    return NextResponse.json({ error: "Unknown resume version" }, { status: 404 });
+  }
   return NextResponse.json({
     id: approved.id,
     approvedAt: approved.approvedAt?.toISOString() ?? null,

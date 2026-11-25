@@ -4112,3 +4112,125 @@ Browser check against the running dev server: signing in through `/login` with
 the seeded admin reached `http://127.0.0.1:3000/profile`, so the new `authorize`
 path still issues a session. The Playwright specs were not re-run for this gate.
 
+
+## Gate 38: tenant-owned writes fail closed
+
+### GATES LEDGER
+
+| Gate # | Sub-Task Name | Observable Outcome | Expected Proof | Status |
+|---|---|---|---|---|
+| 38.1 | One ownership map for every tenant-owned model | Each owned model names the predicate that proves ownership, including the models that own rows only through a parent | `TENANT_OWNERS` in `packages/db/src/tenant-writes.ts` | [MET] |
+| 38.2 | Fail closed at the client | An `update`, `updateMany`, `delete`, `deleteMany` or `upsert` without an owner predicate throws before the database is touched | `prisma` is the base client extended with `$allModels.$allOperations` → `assertTenantWriteScope` | [MET] |
+| 38.3 | Transactions are covered too | A predicate-free write inside an interactive transaction also throws | test: `$transaction` rejects with `TenantScopeError` | [MET] |
+| 38.4 | Product call sites carry the predicate | No helper writes an owned row by bare id | `fact`, `resumeVersion`, `answerBankEntry`, `passwordResetToken` writes all name the owner | [MET] |
+| 38.5 | Cross-tenant sweeps are explicit | The only way past the guard is a named scope, used only by the claim and run sweeps | `withSystemWrites(reason, fn)` in `packages/db/src/tenant-writes.ts` | [MET] |
+| 38.6 | Two-tenant proof | Account B cannot update, delete or approve account A's rows, directly or through a helper | `packages/db/test/tenantWrites.test.ts`: 7 cases, all passing | [MET] |
+| 38.7 | Existing gates green | Lint, typecheck and the full suite pass | Real command output below | [MET] |
+
+### Why the guard is on the client, not in each helper
+
+Every helper that writes already knows its caller's `userId`, and the routes pass
+it. What was missing was a failure mode: a new helper, or a helper reached from a
+worker, could write `where: { id }` and nobody would notice until an IDOR report.
+Naming the owner in each helper is discipline; a guard is a property. So the
+client itself refuses the write, which covers route handlers, workers and
+`$transaction` callbacks without any of them opting in:
+
+```ts
+export const prisma = new PrismaClient().$extends({
+  query: {
+    $allModels: {
+      async $allOperations({ model, operation, args, query }) {
+        assertTenantWriteScope(model, operation, args);
+        return query(args);
+      },
+    },
+  },
+});
+```
+
+`assertTenantWriteScope` looks the model up in `TENANT_OWNERS` and accepts any of
+the spellings Prisma allows for the same predicate:
+
+- `{ userId }`, `{ userId: "…" }`, `{ userId: { equals } }`, `{ userId: { in: [...] } }`
+- `{ profile: { is: { userId } } }` and `{ profile: { userId } }` for rows owned
+  through a parent (`Fact`, `ResumeVersion`, `ApplicationEvent`, `ProjectPlan`)
+- `{ userId_key: { userId, key } }`, the compound unique `upsertAnswer` uses
+
+`not`, `notIn` and an empty filter are refused: they match other accounts' rows
+too. Creates are deliberately not guarded — a create carries the owner it claims,
+and Prisma cannot point one at an existing row.
+
+### Where the escape is, and why it exists
+
+Four writes are cross-tenant by design: `claimApplication`,
+`releaseApplication`, `releaseStaleApplicationClaims` and the autopilot run
+transitions (including the stale-run sweep). A worker claims the row the queue
+handed it, and a sweep looks for claims left behind by a crashed process across
+every account; neither has a caller whose `userId` it could name. Rather than
+leave four unguarded holes, they run inside
+
+```ts
+withSystemWrites("stale application claim sweep", () => prisma.$transaction(…))
+```
+
+which is an `AsyncLocalStorage` scope: it opens the guard for exactly that
+callback and closes with it. It is not exported to any route; only the data layer
+uses it, and the test proves the scope does not leak to the next write.
+
+MatchScore is the one model left out of the map. Its upsert is keyed by
+`jobId_profileId_algoVersion`, so it cannot carry a `userId` predicate at all.
+`saveMatchScore` therefore takes `userId`, verifies the profile belongs to that
+account, and writes nothing (returns `null`) otherwise; the test covers the
+cross-tenant call.
+
+### Gotchas this gate cost
+
+- **Prisma promises are lazy.** `withSystemWrites` first wrapped the callback
+  directly, and the guard still fired: the query only runs when the promise is
+  awaited, and the `.then` attached outside the scope ran under the outer store.
+  The scope now awaits inside itself (`systemScope.run(reason, async () => await run())`).
+- **`instanceof` does not survive `$extends`.** The extended client throws
+  `PrismaClientKnownRequestError` instances that fail
+  `error instanceof Prisma.PrismaClientKnownRequestError`, so the P2025 check is
+  on `error.code`. And `try { return prisma.$transaction(…) }` never catches the
+  rejection it produces; it has to be `return await`.
+- Test fixtures that clean up across accounts now have to say so. Each got the
+  owner predicate where it had one, and the teardown that genuinely spans two
+  accounts (`tenantWrites.test.ts`) uses a system scope.
+
+### Real output
+
+```
+$ cd packages/db && pnpm exec vitest run test/tenantWrites.test.ts --reporter=verbose
+ ✓ test/tenantWrites.test.ts > gate 38: tenant-owned writes are owner-scoped in the query itself > refuses an update whose where clause names only the row id 2306ms
+ ✓ test/tenantWrites.test.ts > gate 38: tenant-owned writes are owner-scoped in the query itself > refuses delete, updateMany and deleteMany the same way 205ms
+ ✓ test/tenantWrites.test.ts > gate 38: tenant-owned writes are owner-scoped in the query itself > refuses the same write inside an interactive transaction 506ms
+ ✓ test/tenantWrites.test.ts > gate 38: tenant-owned writes are owner-scoped in the query itself > lets account B write nothing through the product helper 299ms
+ ✓ test/tenantWrites.test.ts > gate 38: tenant-owned writes are owner-scoped in the query itself > keeps another account's answer row alive 205ms
+ ✓ test/tenantWrites.test.ts > gate 38: tenant-owned writes are owner-scoped in the query itself > refuses a resume version addressed through another account's profile 300ms
+ ✓ test/tenantWrites.test.ts > gate 38: tenant-owned writes are owner-scoped in the query itself > opens the guard only inside a named system scope 105ms
+
+ Test Files  1 passed (1)
+      Tests  7 passed (7)
+TENANT_TEST_EXIT=0
+
+$ pnpm lint
+LINT_EXIT=0
+
+$ pnpm typecheck
+TSC_EXIT=0
+
+$ pnpm test
+ @jobpilot/db:test        Test Files  15 passed (15)
+ @jobpilot/db:test             Tests  71 passed (71)
+ @jobpilot/web:test       Test Files  6 passed (6)
+ @jobpilot/autopilot:test Test Files  4 passed | 1 skipped (5)
+ Tasks:    8 successful, 8 total
+TEST_EXIT=0
+```
+
+The db suite went from 64 to 71 tests; the seven added cases are the ones above.
+The skipped autopilot file is the pre-existing gate 2.4 integration test, which
+needs `jobpilot_e2e`. The UI was not exercised for this gate: only data-layer
+writes and their callers changed.

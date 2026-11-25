@@ -37,9 +37,13 @@ beforeAll(async () => {
 
 afterAll(async () => {
   // Audit rows are append-only now: cleanup leaves them in place.
-  await prisma.resumeVersion.deleteMany({ where: { profileId } });
+  await prisma.resumeVersion.deleteMany({
+    where: { profileId, profile: { is: { userId: userId! } } },
+  });
   await prisma.answerBankEntry.deleteMany({ where: { userId } });
-  await prisma.fact.deleteMany({ where: { profileId } });
+  await prisma.fact.deleteMany({
+    where: { profileId, profile: { is: { userId: userId! } } },
+  });
   if (userId) await prisma.profile.deleteMany({ where: { userId } });
   for (const id of [userId, otherUserId]) {
     if (id) await prisma.user.delete({ where: { id } }).catch(() => undefined);
@@ -76,9 +80,13 @@ describe("gate 6.3: versions persist with their reports and audit row", () => {
     });
     versionIds.push(second.id);
 
-    await setResumeVersionArtifacts(second.id, {
-      pdfPath: "/api/documents/pdf-1",
-      docxPath: "/api/documents/docx-1",
+    await setResumeVersionArtifacts({
+      id: second.id,
+      userId,
+      artifacts: {
+        pdfPath: "/api/documents/pdf-1",
+        docxPath: "/api/documents/docx-1",
+      },
     });
     const stored = await findResumeVersion({ id: second.id, profileId });
     expect(stored?.pdfPath).toBe("/api/documents/pdf-1");
@@ -93,8 +101,8 @@ describe("gate 6.3: versions persist with their reports and audit row", () => {
 describe("gate 6.4: approval is explicit and audited", () => {
   it("sets approvedAt once and records resume.approve", async () => {
     const id = versionIds[0]!;
-    const approved = await approveResumeVersion(id);
-    expect(approved.approvedAt).toBeInstanceOf(Date);
+    const approved = await approveResumeVersion({ id, userId });
+    expect(approved?.approvedAt).toBeInstanceOf(Date);
 
     const audit = await prisma.auditLog.findFirst({
       where: { entityId: id, action: "resume.approve" },

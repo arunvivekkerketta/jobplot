@@ -75,9 +75,11 @@ function callContract(contract: ForUserContract, input: { id: string; userId: st
 
 afterAll(async () => {
   await prisma.applicationEvent.deleteMany({
-    where: { application: { jobId: { in: jobIds } } },
+    where: { application: { jobId: { in: jobIds }, userId: { in: userIds } } },
   });
-  await prisma.application.deleteMany({ where: { jobId: { in: jobIds } } });
+  await prisma.application.deleteMany({
+    where: { jobId: { in: jobIds }, userId: { in: userIds } },
+  });
   await prisma.job.deleteMany({ where: { id: { in: jobIds } } });
   // Audit rows are append-only now: cleanup leaves them in place.
   await prisma.user.deleteMany({ where: { id: { in: userIds } } });

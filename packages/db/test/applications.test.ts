@@ -59,8 +59,12 @@ async function ensureUser(): Promise<string> {
 }
 
 afterAll(async () => {
-  const jobs = { job: { canonicalUrl: { contains: stamp } } };
-  await prisma.application.deleteMany({ where: jobs });
+  if (userId) {
+    // Every application row has an owner; the cleanup names it (gate 38).
+    await prisma.application.deleteMany({
+      where: { job: { canonicalUrl: { contains: stamp } }, userId },
+    });
+  }
   await prisma.job.deleteMany({ where: { canonicalUrl: { contains: stamp } } });
   if (userId) {
     await prisma.answerBankEntry.deleteMany({ where: { userId } });
@@ -88,7 +92,10 @@ describe("gate 1.4: one posting is run by one run at a time (H5)", () => {
     expect(await claimApplication(applicationId)).toBe(true);
 
     const stale = new Date(Date.now() - 31 * 60_000);
-    await prisma.application.update({ where: { id: applicationId }, data: { claimedAt: stale } });
+    await prisma.application.update({
+      where: { id: applicationId, userId: userId! },
+      data: { claimedAt: stale },
+    });
 
     expect(await claimApplication(applicationId)).toBe(true);
   });
@@ -115,7 +122,7 @@ describe("a claim a dead run left behind is released, a live one is not", () => 
 
     // The process that owned this row died 31 minutes ago: past the budget.
     await prisma.application.update({
-      where: { id: applicationId },
+      where: { id: applicationId, userId: userId! },
       data: { claimedAt: new Date(Date.now() - 31 * 60_000) },
     });
 
@@ -167,7 +174,7 @@ describe("a claim a dead run left behind is released, a live one is not", () => 
     // The result lands first, then a sweep runs with an old cutoff: the row is
     // SUBMITTED and must not be handed back to the queue.
     await prisma.application.update({
-      where: { id: applicationId },
+      where: { id: applicationId, userId: userId! },
       data: { status: "SUBMITTED", claimedAt: new Date(Date.now() - 31 * 60_000) },
     });
 
@@ -209,7 +216,9 @@ describe("an application belongs to the account that queued it", () => {
       });
       expect(owners.map((row) => row.userId).sort()).toEqual([owner, other.id].sort());
     } finally {
-      await prisma.application.deleteMany({ where: { jobId: job.id } });
+      await prisma.application.deleteMany({
+        where: { jobId: job.id, userId: { in: [owner, other.id] } },
+      });
       await prisma.job.deleteMany({ where: { id: job.id } });
       await prisma.user.deleteMany({ where: { id: other.id } });
     }
@@ -356,7 +365,7 @@ describe("gate 1.6: sensitive answers are encrypted at rest (H2)", () => {
       sensitive: true,
     });
     await prisma.answerBankEntry.update({
-      where: { id: saved.id },
+      where: { id: saved.id, userId: owner },
       data: { answer: "v1.AAAA.BBBB.CCCC" },
     });
 

@@ -68,6 +68,7 @@ describe("gate 5.5: one score per job, profile and algorithm version", () => {
 
     const job = await createJob("one", "Backend Engineer", "TypeScript and PostgreSQL");
     const first = await saveMatchScore({
+      userId,
       jobId: job.id,
       profileId,
       score: 61,
@@ -76,6 +77,7 @@ describe("gate 5.5: one score per job, profile and algorithm version", () => {
       algoVersion: 1,
     });
     const second = await saveMatchScore({
+      userId,
       jobId: job.id,
       profileId,
       score: 78,
@@ -84,11 +86,12 @@ describe("gate 5.5: one score per job, profile and algorithm version", () => {
       algoVersion: 1,
     });
 
-    expect(second.id).toBe(first.id);
-    expect(second.score).toBe(78);
+    expect(second?.id).toBe(first?.id);
+    expect(second?.score).toBe(78);
     expect(await prisma.matchScore.count({ where: { profileId } })).toBe(1);
 
     await saveMatchScore({
+      userId,
       jobId: job.id,
       profileId,
       score: 70,
@@ -102,6 +105,7 @@ describe("gate 5.5: one score per job, profile and algorithm version", () => {
   it("lists best first and filters at the threshold", async () => {
     const low = await createJob("low", "Nurse", "patient care");
     await saveMatchScore({
+      userId,
       jobId: low.id,
       profileId,
       score: 40,

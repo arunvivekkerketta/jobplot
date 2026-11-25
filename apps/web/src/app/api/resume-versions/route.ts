@@ -160,9 +160,13 @@ export async function POST(req: Request) {
     keywordReport: deterministic.keywordReport,
   });
 
-  await setResumeVersionArtifacts(version.id, {
-    pdfPath: `/api/documents/${pdfDocument.id}`,
-    docxPath: `/api/documents/${docxDocument.id}`,
+  await setResumeVersionArtifacts({
+    id: version.id,
+    userId,
+    artifacts: {
+      pdfPath: `/api/documents/${pdfDocument.id}`,
+      docxPath: `/api/documents/${docxDocument.id}`,
+    },
   });
 
   return NextResponse.json(

@@ -136,7 +136,7 @@ describe.skipIf(!IS_E2E_DATABASE)("gate 2.4: a failed real run leaves no temp di
     // Children that do not cascade from User go first: applications (Job), the
     // settings row, documents, then the profile, which takes its facts, matches
     // and resume versions with it.
-    await prisma.application.deleteMany({ where: { jobId } });
+    await prisma.application.deleteMany({ where: { jobId, userId } });
     // Audit rows are append-only now: cleanup leaves them in place.
     await prisma.settings.deleteMany({ where: { userId } });
     await prisma.document.deleteMany({ where: { userId } });

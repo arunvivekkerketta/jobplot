@@ -19,11 +19,50 @@ import {
   type JobDraft,
 } from "@jobpilot/sources";
 
+import {
+  assertTenantWriteScope,
+  withSystemWrites,
+} from "./tenant-writes.js";
+
+export {
+  TENANT_OWNERS,
+  TenantScopeError,
+  systemWriteReason,
+  withSystemWrites,
+} from "./tenant-writes.js";
+
+/**
+ * P2025 is "the filter matched no row". Checked by code rather than `instanceof`
+ * because the extension below re-exports its own error classes.
+ */
+function isRecordNotFound(error: unknown): boolean {
+  return (
+    typeof error === "object" &&
+    error !== null &&
+    (error as { code?: unknown }).code === "P2025"
+  );
+}
+
 /** The product's only password hash: argon2id with the library defaults. */
 export const hashPassword = argonHash;
 export const verifyPassword = argonVerify;
 
-export const prisma = new PrismaClient();
+/**
+ * Every write on a tenant-owned model passes the guard first (gate 38), so a
+ * route, worker or transaction that forgets `userId` fails closed with
+ * `TenantScopeError` instead of touching a row it does not own. Reads are
+ * already owner-scoped by their callers; this closes the write side.
+ */
+export const prisma = new PrismaClient().$extends({
+  query: {
+    $allModels: {
+      async $allOperations({ model, operation, args, query }) {
+        assertTenantWriteScope(model, operation, args);
+        return query(args);
+      },
+    },
+  },
+});
 
 /**
  * Interactive transactions hold a pooled connection until they commit. Prisma's
@@ -154,7 +193,11 @@ export async function saveProfileWithFacts(
       ? await tx.profile.update({ where: { userId }, data })
       : await tx.profile.create({ data: { ...data, userId } });
 
-    await tx.fact.deleteMany({ where: { profileId: saved.id } });
+    // The profile was just upserted by `userId`, and the delete repeats that
+    // ownership rather than trusting the id it read back (gate 38).
+    await tx.fact.deleteMany({
+      where: { profileId: saved.id, profile: { is: { userId } } },
+    });
     await tx.fact.createMany({
       data: factRows.map((f) => ({ ...f, profileId: saved.id })),
     });
@@ -372,7 +415,10 @@ export async function claimApplication(
   now = new Date(),
 ): Promise<boolean> {
   const staleBefore = new Date(now.getTime() - CLAIM_STALE_MS);
-  const claimed = await prisma.application.updateMany({
+  // Cross-tenant by design: a worker claims a row the queue already selected for
+  // it. This is the explicit system scope, not a missing predicate (gate 38).
+  return withSystemWrites("auto-pilot claim of a queued row", async () => {
+    const claimed = await prisma.application.updateMany({
     where: {
       id: applicationId,
       OR: [
@@ -389,17 +435,21 @@ export async function claimApplication(
         { AND: [{ status: "RUNNING" }, { claimedAt: { lt: staleBefore } }] },
       ],
     },
-    data: { status: "RUNNING", claimedAt: now },
+      data: { status: "RUNNING", claimedAt: now },
+    });
+    return claimed.count === 1;
   });
-  return claimed.count === 1;
 }
 
 /** Gives a claim back without recording a result: the browser never opened. */
 export async function releaseApplication(applicationId: string): Promise<void> {
-  await prisma.application.updateMany({
-    where: { id: applicationId, status: "RUNNING" },
-    data: { status: "QUEUED", claimedAt: null },
-  });
+  // The same explicit system scope as the claim: a run gives back what it took.
+  await withSystemWrites("auto-pilot release of a claimed row", () =>
+    prisma.application.updateMany({
+      where: { id: applicationId, status: "RUNNING" },
+      data: { status: "QUEUED", claimedAt: null },
+    }),
+  );
 }
 
 /**
@@ -414,7 +464,10 @@ export async function releaseApplication(applicationId: string): Promise<void> {
 export async function releaseStaleApplicationClaims(input: {
   olderThan: Date;
 }): Promise<{ released: number; ids: string[] }> {
-  return prisma.$transaction(async (tx) => {
+  // A sweep is cross-tenant on purpose: it looks for claims left behind by a
+  // crashed run across every account.
+  return withSystemWrites("stale application claim sweep", () =>
+  prisma.$transaction(async (tx) => {
     const stale = await tx.application.findMany({
       where: { status: "RUNNING", claimedAt: { lt: input.olderThan } },
       select: { id: true },
@@ -461,7 +514,8 @@ export async function releaseStaleApplicationClaims(input: {
     }
 
     return { released: released.length, ids: released };
-  }, TX_OPTIONS);
+  }, TX_OPTIONS),
+  );
 }
 
 export interface RecordResultInput {
@@ -563,7 +617,7 @@ export async function recordApplicationResult(
   } catch (error) {
     // P2025 is "no row matched the filter": a missing id and another account's id
     // are the same answer, so a caller can map both to 404 without a second read.
-    if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === "P2025") {
+    if (isRecordNotFound(error)) {
       return null;
     }
     throw error;
@@ -571,6 +625,8 @@ export async function recordApplicationResult(
 }
 
 export interface SaveMatchScoreInput {
+  /** The account the profile must belong to; verified before the write. */
+  userId: string;
   jobId: string;
   profileId: string;
   score: number;
@@ -586,7 +642,16 @@ export interface SaveMatchScoreInput {
  */
 export async function saveMatchScore(
   input: SaveMatchScoreInput,
-): Promise<{ id: string; score: number }> {
+): Promise<{ id: string; score: number } | null> {
+  // MatchScore repeats no owner: its upsert is keyed by
+  // (job, profile, algoVersion). Ownership is therefore proved before the write,
+  // and a profile that is not this account's writes nothing (gate 38).
+  const profile = await prisma.profile.findFirst({
+    where: { id: input.profileId, userId: input.userId },
+    select: { id: true },
+  });
+  if (!profile) return null;
+
   return prisma.matchScore.upsert({
     where: {
       jobId_profileId_algoVersion: {
@@ -796,27 +861,44 @@ export async function saveResumeVersion(
   }, TX_OPTIONS);
 }
 
-/** Attaches the rendered files; `pdfPath`/`docxPath` are download URLs. */
-export async function setResumeVersionArtifacts(
-  id: string,
-  artifacts: { pdfPath?: string | null; docxPath?: string | null },
-): Promise<void> {
-  await prisma.resumeVersion.update({
-    where: { id },
+/**
+ * Attaches the rendered files; `pdfPath`/`docxPath` are download URLs. A version
+ * is addressed through its owner's predicate, so an id alone cannot attach files
+ * to somebody else's version (gate 38).
+ */
+export async function setResumeVersionArtifacts(input: {
+  id: string;
+  userId: string;
+  artifacts: { pdfPath?: string | null; docxPath?: string | null };
+}): Promise<boolean> {
+  const { count } = await prisma.resumeVersion.updateMany({
+    where: { id: input.id, profile: { is: { userId: input.userId } } },
     data: {
-      ...(artifacts.pdfPath !== undefined ? { pdfPath: artifacts.pdfPath } : {}),
-      ...(artifacts.docxPath !== undefined ? { docxPath: artifacts.docxPath } : {}),
+      ...(input.artifacts.pdfPath !== undefined
+        ? { pdfPath: input.artifacts.pdfPath }
+        : {}),
+      ...(input.artifacts.docxPath !== undefined
+        ? { docxPath: input.artifacts.docxPath }
+        : {}),
     },
   });
+  return count === 1;
 }
 
-/** Approval is explicit and audited; it is what the submit path checks (gate 6.4). */
-export async function approveResumeVersion(
-  id: string,
-): Promise<{ id: string; approvedAt: Date | null }> {
-  return prisma.$transaction(async (tx) => {
+/**
+ * Approval is explicit and audited; it is what the submit path checks (gate
+ * 6.4). `null` means the version does not exist *or* is not this account's: the
+ * caller cannot tell the two apart, and nothing was written either way.
+ */
+export async function approveResumeVersion(input: {
+  id: string;
+  userId: string;
+}): Promise<{ id: string; approvedAt: Date | null } | null> {
+  try {
+  // `await` matters: without it the rejection escapes the catch below.
+  return await prisma.$transaction(async (tx) => {
     const version = await tx.resumeVersion.update({
-      where: { id },
+      where: { id: input.id, profile: { is: { userId: input.userId } } },
       data: { approvedAt: new Date() },
       select: { id: true, approvedAt: true, profile: { select: { userId: true } } },
     });
@@ -832,6 +914,14 @@ export async function approveResumeVersion(
     });
     return version;
   }, TX_OPTIONS);
+  } catch (error) {
+    // P2025 is "no row matched the filter": a missing id and another account's
+    // id are the same answer, so a caller can map both to 404.
+    if (isRecordNotFound(error)) {
+      return null;
+    }
+    throw error;
+  }
 }
 
 export async function listResumeVersions(profileId: string, take = 25) {
@@ -1204,7 +1294,12 @@ export async function consumePasswordResetToken(input: {
   return prisma.$transaction(async (tx) => {
     const now = new Date();
     const claimed = await tx.passwordResetToken.updateMany({
-      where: { id: candidate.id, usedAt: null, expiresAt: { gt: now } },
+      where: {
+        id: candidate.id,
+        userId: candidate.userId,
+        usedAt: null,
+        expiresAt: { gt: now },
+      },
       data: { usedAt: now },
     });
     if (claimed.count !== 1) return { status: "INVALID_TOKEN" as const };
@@ -1325,7 +1420,9 @@ export async function deleteAnswer(input: { userId: string; id: string }): Promi
   });
   if (!existing) return false;
   await prisma.$transaction(async (tx) => {
-    await tx.answerBankEntry.delete({ where: { id: existing.id } });
+    await tx.answerBankEntry.delete({
+      where: { id: existing.id, userId: input.userId },
+    });
     await tx.auditLog.create({
       data: {
         actor: "USER",
@@ -1573,32 +1670,40 @@ export async function createAutopilotRun(input: {
  * of the same job cannot run the batch twice.
  */
 export async function startAutopilotRun(id: string): Promise<boolean> {
-  const { count } = await prisma.autopilotRun.updateMany({
-    where: { id, status: "QUEUED" },
-    data: { status: "RUNNING", startedAt: new Date() },
+  // A run transition is made by the worker that owns the queued job, addressed by
+  // run id: the explicit system scope, never a request handler (gate 38).
+  return withSystemWrites("auto-pilot run transition", async () => {
+    const { count } = await prisma.autopilotRun.updateMany({
+      where: { id, status: "QUEUED" },
+      data: { status: "RUNNING", startedAt: new Date() },
+    });
+    return count === 1;
   });
-  return count === 1;
 }
 
 export async function finishAutopilotRun(input: {
   id: string;
   result: Record<string, unknown>;
 }): Promise<void> {
-  await prisma.autopilotRun.update({
-    where: { id: input.id },
-    data: {
-      status: "DONE",
-      finishedAt: new Date(),
-      result: input.result as Prisma.InputJsonValue,
-    },
-  });
+  await withSystemWrites("auto-pilot run transition", () =>
+    prisma.autopilotRun.update({
+      where: { id: input.id },
+      data: {
+        status: "DONE",
+        finishedAt: new Date(),
+        result: input.result as Prisma.InputJsonValue,
+      },
+    }),
+  );
 }
 
 export async function failAutopilotRun(input: { id: string; error: string }): Promise<void> {
-  await prisma.autopilotRun.update({
-    where: { id: input.id },
-    data: { status: "FAILED", finishedAt: new Date(), error: input.error.slice(0, 1000) },
-  });
+  await withSystemWrites("auto-pilot run transition", () =>
+    prisma.autopilotRun.update({
+      where: { id: input.id },
+      data: { status: "FAILED", finishedAt: new Date(), error: input.error.slice(0, 1000) },
+    }),
+  );
 }
 
 /** Owner-scoped read: a run id from another account is simply not found. */
@@ -1628,9 +1733,12 @@ export async function getAutopilotRun(input: {
 
 /** A run that a worker never picked up must not stay QUEUED for ever. */
 export async function failStaleAutopilotRuns(before: Date): Promise<number> {
-  const { count } = await prisma.autopilotRun.updateMany({
-    where: { status: { in: ["QUEUED", "RUNNING"] }, requestedAt: { lt: before } },
-    data: { status: "FAILED", finishedAt: new Date(), error: "No worker picked the run up." },
+  // Cross-tenant sweep by design: any account's run can be stranded.
+  return withSystemWrites("stale auto-pilot run sweep", async () => {
+    const { count } = await prisma.autopilotRun.updateMany({
+      where: { status: { in: ["QUEUED", "RUNNING"] }, requestedAt: { lt: before } },
+      data: { status: "FAILED", finishedAt: new Date(), error: "No worker picked the run up." },
+    });
+    return count;
   });
-  return count;
 }

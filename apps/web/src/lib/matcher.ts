@@ -128,6 +128,7 @@ export async function recomputeMatches(
     }
 
     await saveMatchScore({
+      userId: profile.userId,
       jobId: job.id,
       profileId: profile.id,
       score: result.score,
