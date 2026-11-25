@@ -55,6 +55,12 @@ export default defineConfig({
       env: {
         ...env,
         DATABASE_URL: e2eDatabase,
+        // This machine also runs the developer server, which holds dozens of pooled
+        // connections, and Postgres refuses new clients past `max_connections`.
+        // A bounded pool for the suite's server keeps the run inside the budget; the
+        // limit is applied by @jobpilot/db, not by adding `&` parameters to the URL
+        // (scripts/e2e-db.mjs shells out, and `&` breaks the command line).
+        PRISMA_POOL_LIMIT: "10",
         NEXTAUTH_URL: BASE_URL,
         AUTH_URL: BASE_URL,
         NEXTAUTH_SECRET:

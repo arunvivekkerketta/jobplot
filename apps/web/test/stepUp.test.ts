@@ -208,6 +208,29 @@ describe("settings step-up", () => {
     });
   });
 
+  it("passes null, not a shared 'unknown' bucket, when no address header is present", async () => {
+    state.reauthenticate.mockResolvedValue({ status: "OK" });
+    const response = await updateSettings(
+      new Request("http://localhost:3000/api/settings", {
+        method: "POST",
+        headers: {
+          host: "localhost:3000",
+          origin: "http://localhost:3000",
+          "content-type": "application/json",
+          cookie: "authjs.session-token=session-cookie-value",
+        },
+        body: JSON.stringify({ allowSubmit: true, currentPassword: "correct" }),
+      }),
+    );
+
+    expect(response.status).toBe(200);
+    // Gate 47: no address means no address dimension. A literal spelling this out
+    // would put every header-less caller in one allowance.
+    expect(state.reauthenticate).toHaveBeenCalledWith(
+      expect.objectContaining({ ip: null }),
+    );
+  });
+
   it("requires step-up for AUTOPILOT but not for safety-off changes", async () => {
     const auto = await updateSettings(request("/api/settings", { mode: "AUTOPILOT" }));
     expect(auto.status).toBe(403);

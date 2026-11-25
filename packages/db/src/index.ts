@@ -62,7 +62,26 @@ export const verifyPassword = argonVerify;
  * `TenantScopeError` instead of touching a row it does not own. Reads are
  * already owner-scoped by their callers; this closes the write side.
  */
-export const prisma = new PrismaClient().$extends({
+/**
+ * An optional, explicit pool bound (gate 47's e2e follow-up).
+ *
+ * A second server on the same machine — the e2e suite's own, next to a running
+ * `pnpm dev` — pushed the pool past Postgres `max_connections` (100) and a page
+ * render failed with "make sure your database server is running", which reads like
+ * a crash and is really exhaustion. When `PRISMA_POOL_LIMIT` is set the client gets
+ * a bounded pool; unset (development, production) keeps Prisma's own default.
+ */
+function boundedDatasourceUrl(): string | undefined {
+  const limit = process.env.PRISMA_POOL_LIMIT?.trim();
+  const base = process.env.DATABASE_URL;
+  if (!limit || !base) return undefined;
+  const separator = base.includes("?") ? "&" : "?";
+  return `${base}${separator}connection_limit=${limit}&pool_timeout=20&connect_timeout=10`;
+}
+
+export const prisma = new PrismaClient(
+  boundedDatasourceUrl() ? { datasourceUrl: boundedDatasourceUrl() } : undefined,
+).$extends({
   query: {
     $allModels: {
       async $allOperations({ model, operation, args, query }) {
@@ -1349,11 +1368,14 @@ function getDummyPasswordHash(): Promise<string> {
 export async function signInWithPassword(input: {
   email: string;
   password: string;
-  /** The address the request came from; "unknown" when no proxy header is present. */
-  ip: string;
+  /**
+   * The address the request came from, or null when the deployment sent none
+   * (gate 47). Null is stored as a fact and never counted as a shared bucket.
+   */
+  ip: string | null;
 }): Promise<SignInResult> {
   const email = input.email.trim().toLowerCase();
-  const ip = input.ip.slice(0, 64);
+  const ip = input.ip ? input.ip.slice(0, 64) : null;
   const user = await prisma.user.findUnique({
     where: { email },
     select: { id: true, email: true, passwordHash: true, sessionVersion: true },
@@ -1364,15 +1386,27 @@ export async function signInWithPassword(input: {
   const result = await prisma.$transaction(async (tx): Promise<SignInResult> => {
     // `pg_advisory_xact_lock` returns void, so these are executes (row count)
     // rather than queries: `$queryRaw` cannot deserialize a void column.
-    await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`login-ip:${ip}`}))`;
+    // Gate 47: only an address that exists may be locked or counted. Counting
+    // `ip: null` would rebuild the shared bucket this gate removes — every caller
+    // without a proxy header colliding in one allowance — so the address dimension
+    // is simply absent here and the account cap below is what bounds the guesses.
+    if (ip !== null) {
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`login-ip:${ip}`}))`;
+    }
     await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`login:${email}`}))`;
 
-    const pairFailures = await tx.loginAttempt.count({
-      where: { email, ip, ok: false, at: { gte: since } },
-    });
-    const ipFailures = await tx.loginAttempt.count({
-      where: { ip, ok: false, at: { gte: since } },
-    });
+    const pairFailures =
+      ip === null
+        ? 0
+        : await tx.loginAttempt.count({
+            where: { email, ip, ok: false, at: { gte: since } },
+          });
+    const ipFailures =
+      ip === null
+        ? 0
+        : await tx.loginAttempt.count({
+            where: { ip, ok: false, at: { gte: since } },
+          });
     const scope = loginThrottleScope({ pairFailures, ipFailures });
     // Refuse before verifying, so a throttled address is not an oracle either.
     if (scope) {
@@ -1442,8 +1476,11 @@ export async function reauthenticate(input: {
   password: string;
   /** Stable per-session id: a hash of the session cookie, never the cookie. */
   sessionKey: string;
-  /** Address the request came from; "unknown" when no proxy header is present. */
-  ip: string;
+  /**
+   * Address the request came from, or null when the deployment sent none
+   * (gate 47). Null is recorded as a fact, not treated as one shared bucket.
+   */
+  ip: string | null;
 }): Promise<ReauthResult> {
   const user = await prisma.user.findUnique({
     where: { id: input.userId },
@@ -1455,20 +1492,28 @@ export async function reauthenticate(input: {
   const since = new Date(Date.now() - LOGIN_FAILURE_WINDOW_MINUTES * 60_000);
   // Bounded so a hostile header cannot grow the index without limit.
   const sessionKey = input.sessionKey.slice(0, 128);
-  const ip = input.ip.slice(0, 64);
+  const ip = input.ip ? input.ip.slice(0, 64) : null;
 
   const result = await prisma.$transaction(async (tx): Promise<ReauthResult> => {
     // `pg_advisory_xact_lock` returns void, so these are executes, not queries.
     await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`stepup:${sessionKey}`}))`;
-    await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`stepup-ip:${ip}`}))`;
+    // Gate 47: no address, no address lock and no address count. Counting
+    // `ip: null` would turn every header-less caller into one throttled crowd, and
+    // that is exactly the bug this gate removes.
+    if (ip !== null) {
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`stepup-ip:${ip}`}))`;
+    }
     await tx.$queryRaw`SELECT id FROM "User" WHERE id = ${user.id} FOR UPDATE`;
 
     const sessionFailures = await tx.stepUpAttempt.count({
       where: { sessionKey, ok: false, at: { gte: since } },
     });
-    const ipFailures = await tx.stepUpAttempt.count({
-      where: { ip, ok: false, at: { gte: since } },
-    });
+    const ipFailures =
+      ip === null
+        ? 0
+        : await tx.stepUpAttempt.count({
+            where: { ip, ok: false, at: { gte: since } },
+          });
     const accountFailures = await tx.loginAttempt.count({
       where: { email, ok: false, at: { gte: since } },
     });

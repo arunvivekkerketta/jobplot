@@ -190,7 +190,9 @@ model StepUpAttempt {
   userId     String
   user       User     @relation(fields: [userId], references: [id], onDelete: Cascade)
   sessionKey String
-  ip         String
+  /// Null when the deployment sent no proxy header, so there was no address to
+  /// count (gate 47). Null is stored as a fact, never matched as a bucket.
+  ip         String?
   at         DateTime @default(now())
   ok         Boolean  @default(false)
 

@@ -5240,3 +5240,145 @@ TEST_EXIT=0
 - The fix makes a user's import visible on *their* audit page. A system fetch's `job.import` rows
   stay unattributed and therefore invisible on every account's page; the fetch route's own
   `job.fetch` row with `actorUserId` is what the user sees there.
+
+---
+
+## Gate 47: no address means no address dimension
+
+### GATES LEDGER
+
+| Gate # | Sub-Task Name | Observable Outcome | Expected Proof | Status |
+|---|---|---|---|---|
+| 47.1 | The address is absent, not "unknown" | A request with no proxy header yields `null` | `clientIp`; 4 web tests, including blank and comma-only headers | [MET] |
+| 47.2 | Step-up never shares a bucket | Header-less failures on one account's session do not throttle another account | db test: 12 failures across 4 accounts, then a bystander signs in `OK`; no `THROTTLED` at all | [MET] |
+| 47.3 | Step-up still bounded without an address | The per-session limit and the account lock still fire | db tests: 4th attempt `THROTTLED {scope:"SESSION"}`; 6th `LOCKED` | [MET] |
+| 47.4 | Sign-in leaves the address dimension out | Three header-less failures on one address do not throttle another account | db test: victim exhausted, bystander `OK` | [MET] |
+| 47.5 | Sign-in still bounded without an address | Five header-less guesses still lock the account | db test: 5 × `WRONG_PASSWORD`, then `LOCKED` | [MET] |
+| 47.6 | The absence is recorded as such | `ip` is stored `NULL`, never a literal | db tests on `LoginAttempt.ip`; `StepUpAttempt.ip` nullable + migration | [MET] |
+| 47.7 | The app passes the truth | A header-less request reaches `reauthenticate` with `ip: null` | web test on `/api/settings` | [MET] |
+| 47.8 | e2e stays honest under the new rule | The suite runs green, including the connection budget that flaked it | 11 passed, twice in a row | [MET] |
+| 47.9 | Existing gates green | lint, typecheck, full suite | real output below | [MET] |
+
+### The bug
+
+`clientIp` returned the literal string `"unknown"` when neither `x-forwarded-for` nor
+`x-real-ip` was present. Every such request was then one caller as far as the
+throttles were concerned:
+
+- step-up: ten failures from anywhere filled the shared address allowance, and from
+  then on `THROTTLED {scope:"IP"}` refused **every** header-less caller's step-up,
+  including accounts that had done nothing;
+- sign-in: the pair allowance (email + address) and the address allowance both
+  collapsed toward one bucket, so an anonymous stranger could deny sign-in to the
+  whole header-less population for fifteen minutes.
+
+That is a denial of service any anonymous client could trigger, and it was also
+wrong in principle: an address that does not exist is not evidence about anybody.
+
+### The rule now
+
+`clientIp(req)` answers `string | null`. Null means the deployment gave no address,
+and no address means the address dimension does not apply:
+
+- `signInWithPassword({ ip: string | null })` takes no address advisory lock, runs
+  no pair count and no address count, and records `ip = null`. The account cap (five
+  failures in fifteen minutes) still bounds the guesses, exactly as the "last resort"
+  dimension was designed to.
+- `reauthenticate({ ip: string | null })` takes no address lock and no address count,
+  records `ip = null`, and keeps the per-session throttle (three failures) and the
+  account cap. The session key is derived from the cookie, so it cannot belong to
+  another account — the dimension that replaces the address is the one that is
+  actually about the attacker.
+- `StepUpAttempt.ip` becomes nullable (migration `20261125180000_step_up_attempt_ip_nullable`);
+  `LoginAttempt.ip` already was.
+
+The important part is what is *not* done: `where: { ip: null }` is never counted. Prisma
+would match `IS NULL` and rebuild the very bucket this gate removes, so the code skips
+the count instead of passing null into it.
+
+Consequence, stated plainly: in a deployment with no proxy header there is no address
+throttling at all. If address throttling is wanted, put the app behind a proxy that
+sets `x-forwarded-for` (the header is only trustworthy then — a client can send its
+own otherwise). The alternative, one shared allowance, protects nobody and refuses
+everybody.
+
+### The e2e flake, and why it is in this gate
+
+Re-running the suite for this change produced two harness failures, neither in the
+specs:
+
+1. `expect(page).toHaveTitle(/Settings · JobPilot/)` received `Profile · JobPilot`,
+   with the server logging `PrismaClientInitializationError … make sure your database
+   server is running at localhost:55432` from `readSession`. Postgres was up: 57
+   pooled connections were already open from the long-running developer server, and
+   the e2e server's pool pushed past `max_connections = 100`.
+2. The first attempt to bound that pool appended `?connection_limit=…` to the e2e
+   `DATABASE_URL`. `scripts/e2e-db.mjs` shells out, so `&` broke the command line and
+   the suite could not even start (`DROP DATABASE … failed`, `'pool_timeout' is not
+   recognized`).
+
+Fix: `@jobpilot/db` honours an explicit `PRISMA_POOL_LIMIT` and passes a bounded
+`datasourceUrl` to the client; the Playwright config sets it to `10` for its own
+server only. Development and production keep Prisma's default, and the database URL
+stays shell-safe.
+
+### Evidence
+
+```
+$ cd apps/web && pnpm exec vitest run test/clientIp.test.ts test/stepUp.test.ts
+ ✓ gate 47 > takes the left-most forwarded hop, which is the client 5ms
+ ✓ gate 47 > falls back to x-real-ip when the forwarded list is missing
+ ✓ gate 47 > answers null when the deployment sent no address at all
+ ✓ gate 47 > answers null for blank headers instead of an empty address
+ ✓ settings step-up > passes null, not a shared 'unknown' bucket, when no address header is present
+```
+
+```
+$ cd packages/db && pnpm exec vitest run test/stepUpThrottle.test.ts test/loginThrottle.test.ts
+ ✓ gate 47 > cannot throttle another account's step-up 575ms
+ ✓ gate 47 > still enforces the per-session limit without an address 268ms
+ ✓ gate 47 > keeps the account lock as the last resort without an address 63ms
+ ✓ gate 47 > does not let one anonymous caller throttle another account 2243ms
+ ✓ gate 47 > still locks an account after five guesses without an address 125ms
+ ✓ gate 47 > records the absence rather than a shared label 36ms
+ ✓ gate 39 > … (five existing cases, unchanged)
+ ✓ gate 41 > … (five existing cases, unchanged)
+```
+
+```
+$ pnpm lint
+LINT_EXIT=0
+
+$ pnpm typecheck
+TSC_EXIT=0
+
+$ pnpm test
+ @jobpilot/db:test        Test Files  20 passed (20)
+ @jobpilot/db:test             Tests  109 passed (109)
+ @jobpilot/web:test       Test Files  7 passed (7)
+ @jobpilot/web:test            Tests  59 passed (59)
+ @jobpilot/autopilot:test      Tests  24 passed | 1 skipped (25)
+ Tasks:    8 successful, 8 total
+TEST_EXIT=0
+
+$ cd apps/web && pnpm exec playwright test tests/e2e/phase9-a11y.spec.ts tests/e2e/phase3.spec.ts --reporter=line
+  11 passed (1.1m)
+E2E_EXIT=0
+```
+
+The e2e pair was run twice after the pool bound and passed both times; the failing
+run before it is quoted above.
+
+### Limits
+
+- With no address there is no address protection. A header-less deployment is exposed
+  to the lockout it was exposed to before gate 41 (five guesses can lock a known
+  account) and to unlimited step-up attempts per *new session* — bounded per session,
+  not per caller. This is the deliberate trade: refuse one attacker's requests versus
+  refuse everybody's.
+- The address is whatever the proxy says. A client that can reach the app directly can
+  send its own `x-forwarded-for`; trusting the header is a deployment property, not
+  something this code can verify.
+- `PRISMA_POOL_LIMIT` bounds the e2e server only. The thirty-to-sixty idle connections
+  held by a long-running `pnpm dev` are untouched; the underlying HMR pool growth is a
+  separate issue that the bound makes survivable rather than solved.

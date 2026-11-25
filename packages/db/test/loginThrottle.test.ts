@@ -28,7 +28,7 @@ async function makeUser(label = "owner"): Promise<string> {
   return email;
 }
 
-const attempt = (email: string, ip: string, password = "not-the-right-password") =>
+const attempt = (email: string, ip: string | null, password = "not-the-right-password") =>
   signInWithPassword({ email, password, ip });
 
 afterAll(async () => {
@@ -36,6 +36,44 @@ afterAll(async () => {
   await prisma.loginAttempt.deleteMany({ where: { email: { contains: stamp } } });
   await prisma.user.deleteMany({ where: { id: { in: userIds } } });
   await prisma.$disconnect();
+});
+
+describe("gate 47: no address means no address dimension", () => {
+  it("does not let one anonymous caller throttle another account", async () => {
+    // Three wrong guesses against one account from callers with no address at all:
+    // the per-pair allowance is reached for *that* email and nothing else. Before
+    // this gate the third one filled a shared "unknown" bucket that every
+    // header-less caller counted into, so an unrelated account was throttled too.
+    const victim = await makeUser("victim");
+    for (let count = 0; count < LOGIN_FAILURE_IP_LIMIT; count += 1) {
+      expect(await attempt(victim, null)).toEqual({ status: "WRONG_PASSWORD" });
+    }
+
+    const bystander = await makeUser("bystander");
+    expect(await attempt(bystander, null, PASSWORD)).toMatchObject({ status: "OK" });
+  });
+
+  it("still locks an account after five guesses without an address", async () => {
+    const email = await makeUser();
+
+    for (let count = 0; count < LOGIN_FAILURE_LIMIT; count += 1) {
+      expect(await attempt(email, null)).toEqual({ status: "WRONG_PASSWORD" });
+    }
+
+    // With no address to narrow it, the account cap is what bounds the guesses.
+    expect(await attempt(email, null, PASSWORD)).toEqual({ status: "LOCKED" });
+  });
+
+  it("records the absence rather than a shared label", async () => {
+    const email = await makeUser();
+    await attempt(email, null);
+
+    const row = await prisma.loginAttempt.findFirst({
+      where: { email },
+      select: { ip: true },
+    });
+    expect(row).toEqual({ ip: null });
+  });
 });
 
 describe("gate 41: one address cannot spend an account's failure budget", () => {

@@ -28,11 +28,17 @@ async function makeUser(): Promise<{ userId: string; email: string }> {
   return { userId: user.id, email };
 }
 
-function attempt(userId: string, sessionKey: string, ip: string, password = "wrong") {
+function attempt(
+  userId: string,
+  sessionKey: string,
+  ip: string | null,
+  password = "wrong",
+) {
   return reauthenticate({ userId, password, sessionKey, ip });
 }
 
 afterAll(async () => {
+  // Step-up attempts cascade with their owner.
   await prisma.loginAttempt.deleteMany({ where: { email: { in: emails } } });
   await prisma.user.deleteMany({ where: { id: { in: userIds } } });
   await prisma.$disconnect();
@@ -151,5 +157,72 @@ describe("gate 39: step-up attempts are throttled per session and per address", 
     });
     expect(audits).toHaveLength(1);
     expect(audits[0]?.payload).toMatchObject({ scope: "SESSION" });
+  });
+});
+
+describe("gate 47: no address means no shared address bucket", () => {
+  it("cannot throttle another account's step-up", async () => {
+    // Four accounts, three failures each, every one of them from a caller that
+    // carries no address at all (twelve failures, past the address allowance).
+    // Before this gate every one of those counted into one "unknown" bucket, so a
+    // stranger's failures refused step-up for people who had nothing to do with
+    // them.
+    const accounts = await Promise.all([makeUser(), makeUser(), makeUser(), makeUser()]);
+    const results: string[] = [];
+
+    for (const [index, account] of accounts.entries()) {
+      for (let n = 0; n < 3; n += 1) {
+        const result = await attempt(account.userId, `anon-${index}-${n}`, null);
+        expect(result).toEqual({ status: "WRONG_PASSWORD" });
+        results.push(result.status);
+      }
+    }
+
+    // No address scope ever fired: with no address there is nothing to key it to.
+    expect(results).not.toContain("THROTTLED");
+
+    // An account that took no part in any of it still gets its password checked.
+    const bystander = await makeUser();
+    expect(await attempt(bystander.userId, "bystander-session", null, OLD_PASSWORD)).toEqual({
+      status: "OK",
+    });
+
+    // The absence is what was recorded, not a shared label.
+    expect(
+      await prisma.stepUpAttempt.count({ where: { userId: accounts[0]!.userId, ip: null } }),
+    ).toBe(3);
+    expect(await prisma.stepUpAttempt.count({ where: { ip: "unknown" } })).toBe(0);
+  });
+
+  it("still enforces the per-session limit without an address", async () => {
+    const { userId } = await makeUser();
+
+    for (let n = 0; n < STEP_UP_SESSION_FAILURE_LIMIT; n += 1) {
+      expect(await attempt(userId, "anon-session", null)).toEqual({ status: "WRONG_PASSWORD" });
+    }
+
+    // The session dimension does not need an address; it is keyed to the stolen
+    // cookie's own session, which cannot belong to anybody else.
+    expect(await attempt(userId, "anon-session", null, OLD_PASSWORD)).toEqual({
+      status: "THROTTLED",
+      scope: "SESSION",
+      retryAfterSeconds: LOGIN_FAILURE_WINDOW_MINUTES * 60,
+    });
+  });
+
+  it("keeps the account lock as the last resort without an address", async () => {
+    const { userId } = await makeUser();
+
+    // Five failures from five fresh sessions with no address anywhere: no session
+    // or address throttle explains it, so the account cap stops it.
+    for (let index = 0; index < 5; index += 1) {
+      expect(await attempt(userId, `anon-spread-${index}`, null)).toEqual({
+        status: "WRONG_PASSWORD",
+      });
+    }
+
+    expect(await attempt(userId, "anon-spread-fresh", null, OLD_PASSWORD)).toEqual({
+      status: "LOCKED",
+    });
   });
 });
