@@ -5,16 +5,13 @@ résumé once, remembers every fact in it, finds and scores postings, tailors a
 résumé and cover letter **from those facts only**, and can fill in and submit
 applications on job boards behind explicit consent, caps and a kill switch.
 
-It is not a spray-and-pray bot. The whole design answers one question: how do you
-automate the tedious 90% of applying without ever inventing a skill, misstating a
-date, or submitting something the user did not approve?
+The design has one constraint: automate the tedious part of applying without ever
+inventing a skill, misstating a date, or submitting something you did not approve.
 
 ## Why it exists
 
-Applying well takes hours per week: reading postings, deciding which are worth it,
-rewriting the résumé for each one, retyping the same answers into a dozen
-different portals. Doing it badly is easy — and a résumé that claims a tool you
-never used is worse than no application at all.
+Applying well takes hours per week: reading postings, rewriting the résumé for each
+one, retyping the same answers into a dozen portals.
 
 JobPilot splits the work so the boring parts run unattended and the judgement
 stays with you:
@@ -64,10 +61,13 @@ care than usual around sessions:
 - **Step-up re-authentication** — enabling submissions, switching to Auto-Pilot or
   unlocking a portal requires your current password, throttled per session and per
   address before the account-wide lockout can trigger.
-- **Sign-in lockout** — five failed passwords for an address trigger a fifteen
-  minute lock, enforced atomically so a parallel burst cannot exceed it.
-- **Password reset** — single-use, expiring, hashed tokens; a change bumps
-  `sessionVersion`, which revokes every token already issued.
+- **Sign-in lockout** — inside a fifteen minute window an account locks after five
+  failed passwords, but one address is refused after three failures against the
+  same account and after ten across accounts, so a single address cannot spend an
+  account's whole budget. Each counter is enforced atomically.
+- **Password reset** — single-use, expiring, hashed tokens. Changing or resetting a
+  password bumps `sessionVersion` and marks every live session row revoked, so
+  cookies issued before the change stop working.
 
 ## Requirements
 
@@ -115,8 +115,10 @@ Any local PostgreSQL 16 with pgvector works; point `DATABASE_URL` at it and run
 
 `apps/mock-ats` is a fake applicant-tracking system that the executor is tested
 against; it is not a real portal and never leaves your machine. `pnpm dev` starts
-it on :4600 (`MOCK_ATS_PORT` overrides). Point a test application at it from the
-Jobs page to watch a submission run end to end.
+it on :4600 (`MOCK_ATS_PORT` overrides); its index lists a form per portal style
+plus the edge cases — CAPTCHA, multi-step, file upload, salary question. Paste one
+of those URLs (`http://localhost:4600/greenhouse/sample`) as a posting to watch a
+submission run end to end.
 
 ## Using it
 
@@ -181,7 +183,6 @@ worker all load it from there).
 | `NEXTAUTH_SECRET`, `NEXTAUTH_URL` | Auth.js session signing and origin |
 | `ADMIN_EMAIL`, `ADMIN_PASSWORD` | The account `pnpm db:seed` creates |
 | `ANTHROPIC_API_KEY`, `LLM_MODEL` | Optional LLM features; deterministic fallbacks without it |
-| `EMBEDDING_PROVIDER` | `local` hashes embeddings; no network needed |
 | `APP_TIMEZONE` | Which calendar day the daily cap counts (e.g. `Asia/Kolkata`) |
 | `ADZUNA_APP_ID`, `ADZUNA_APP_KEY` | The Adzuna source adapter |
 | `JOBPILOT_IN_PROCESS_WORKER` | Set `0` to leave run consumption to the worker container |
@@ -199,13 +200,13 @@ worker all load it from there).
 | `pnpm build` | Build all packages and apps |
 | `pnpm lint` | ESLint across the workspace |
 | `pnpm typecheck` | `tsc --noEmit` in every package |
-| `pnpm test` | vitest unit tests (core, llm, db, render, sources, autopilot, web) |
+| `pnpm test` | vitest unit tests (core, llm, db, render, sources, apply, autopilot, web) |
 | `pnpm test:integration` | Gate 2.4 against `<your database>_e2e` |
 | `pnpm e2e` | Playwright against its own database on :3100 |
 | `pnpm db:migrate` | Apply committed Prisma migrations |
 | `pnpm db:seed` | Upsert the admin user and default Settings |
 | `pnpm db:generate` | Regenerate the Prisma client |
-| `pnpm db:studio` | Prisma Studio |
+| `pnpm --filter @jobpilot/db db:studio` | Prisma Studio |
 
 `pnpm e2e` never touches your development database: it starts `next dev` on :3100
 against `<your database>_e2e`, drops, migrates and re-seeds that database before
@@ -215,9 +216,12 @@ mocks only `playwright`; it skips itself unless `DATABASE_URL` names an `_e2e`
 database, and `pnpm test:integration` fails if it skipped rather than ran — so a
 skipped proof cannot pass for a green one.
 
-CI runs `pnpm lint`, `pnpm typecheck` and `pnpm test` on every push and pull
-request with a `pgvector` service container, then the Playwright suite. No LLM key
-is configured there, so CI exercises the deterministic fallbacks.
+CI runs on every push and pull request against a `pgvector` service container:
+`pnpm db:generate`, migrations and seed, the gate 2.4 real-database test
+(`pnpm test:integration`), the compose secret audit, the workflow-YAML check, then
+lint, typecheck and unit tests. A second job runs the Playwright suite on its own
+container. No LLM key is configured there, so CI exercises the deterministic
+fallbacks.
 
 ## Layout
 
