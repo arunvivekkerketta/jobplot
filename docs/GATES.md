@@ -5783,3 +5783,152 @@ bumped version.
   unaffected; that cannot happen through the app, because a new session is only created
   by a sign-in that verifies the new password, but it is worth stating rather than
   implying the revoke is globally serialized.
+
+## Gate 52: the README says what the code does
+
+### GATES LEDGER
+
+| Gate # | Sub-Task Name | Observable Outcome | Expected Proof | Status |
+|---|---|---|---|---|
+| 52.1 | Every command in the docs exists | No script is described that the workspace does not have | `node -e "Object.keys(require('./package.json').scripts)"` lists `dev build lint check:compose check:workflows typecheck test test:integration e2e db:migrate db:seed db:generate postinstall format` — no `db:studio`, so the row names `pnpm --filter @jobpilot/db db:studio` | [MET] |
+| 52.2 | The test matrix is complete | `pnpm test` names every package that runs tests | per-package scripts: `apply` also has `test` (73 tests), now listed | [MET] |
+| 52.3 | Ports are the ones the apps bind | :3000 dev web, :3100 e2e web, :4600 mock ATS, :5432 compose db (`.pgdata` on 55432) | `apps/web/package.json` `next dev -p 3000`, `playwright.config.ts` `PORT=3100`, `apps/mock-ats/src/server.ts` `MOCK_ATS_PORT ?? 4600`, `docker-compose.yml` `127.0.0.1:5432` | [MET] |
+| 52.4 | The lockout paragraph matches the policy | One address cannot spend an account's whole budget | `packages/core/src/auth-policy.ts`: account 5, per-(account,address) 3, per-address 10 in 15 min — prose rewritten to those numbers | [MET] |
+| 52.5 | Reset revokes sessions, not only tokens | Docs say the session rows die | `packages/db/src/index.ts` gate 51 `updateMany({ revokedAt: null })` in both password paths | [MET] |
+| 52.6 | Every configured variable is read by code | No phantom row | `EMBEDDING_PROVIDER` appears only in `.env.example` and `docker-compose.yml`, never in code → row removed; `AUTOPILOT_CRON` (`apps/worker/src/index.ts`), `APP_TIMEZONE`, `SMTP_URL` (unused, now stated) confirmed | [MET] |
+| 52.7 | Page names match the sidebar | Twelve links, twelve rows | `apps/web/src/app/NavLinks.tsx` `GROUPS` labels equal the table's page column | [MET] |
+| 52.8 | Settings holds what the table claims | Mode, caps, threshold, kill switch, password, devices | `apps/web/src/app/settings/page.tsx` renders `SettingsForm` (mode, allowSubmit, dailyCap, matchThreshold, killSwitch), `ChangePasswordForm`, `SessionsPanel` | [MET] |
+| 52.9 | The mock ATS advice is runnable | A reader can reach a form | `apps/mock-ats/src/server.ts` index links `/greenhouse/sample`, `/lever/sample`, `/ashby/sample`, `/edge/*`; docs now name a real URL instead of "from the Jobs page" (`MOCK_ATS_URL` is read only by the e2e config and specs) | [MET] |
+| 52.10 | CI is described as it runs | Steps in the docs equal steps in the workflow | `.github/workflows/ci.yml`: db:generate, migrate+seed, `test:integration`, `check:compose`, `check:workflows`, lint, typecheck, test, then a second job running `pnpm e2e` | [MET] |
+| 52.11 | The invariants table points at real code | Each I-row names something that enforces it | I1 `packages/core/guardrails/claimValidator.ts`; I2 `packages/llm/src/untrusted.ts` (`UNTRUSTED_PREAMBLE`, tag escaping); I5 `packages/apply/src/answers.ts`; I6 `packages/render` watermark; I7 `packages/core/crypto.ts` + `packages/llm/src/redact.ts`; I8 `writeAudit` hash chain | [MET] |
+| 52.12 | Existing gates green | lint, typecheck, unit suite | real output below | [MET] |
+
+### What was wrong and what changed
+
+- `pnpm db:studio` was documented at the root, where it does not exist. It is now
+  `pnpm --filter @jobpilot/db db:studio`.
+- The `pnpm test` row omitted `apply`, which runs 73 tests.
+- The lockout bullet claimed "five failed passwords for an address". The policy is the
+  other way round: five lock the account, three refuse an address against one account and
+  ten refuse it across accounts, and the address counters fire before the account lock —
+  that ordering is what stops one address from spending an account's budget.
+- `EMBEDDING_PROVIDER` had a row but no reader. Deleted; the variable is still passed
+  through compose and remains unused, which the `SMTP_URL` sentence already models.
+- The mock ATS paragraph told the reader to point an application at it "from the Jobs
+  page". Nothing in the web app reads `MOCK_ATS_URL`; only `playwright.config.ts` and the
+  e2e specs do. The paragraph now names the index and a pasteable form URL.
+- The CI paragraph listed three commands; the workflow runs eight before the separate
+  Playwright job.
+- Marketing sentences in the intro and "Why it exists" were cut to the claim each one
+  actually makes.
+
+### Evidence
+
+```
+$ grep -n "playwright" apps/web/package.json package.json
+apps/web/package.json:11:    "e2e": "playwright test",
+apps/web/package.json:31:    "@playwright/test": "^1.55.0",
+$ ls apps/web/node_modules/.bin | grep playwright
+playwright
+playwright.CMD
+playwright.ps1
+```
+
+so `pnpm exec playwright install chromium` in `apps/web` resolves, and CI runs the same
+binary as `pnpm --filter @jobpilot/web exec playwright install --with-deps chromium`.
+
+```
+$ pnpm lint
+LINT_EXIT=0
+$ pnpm typecheck
+TSC_EXIT=0
+$ pnpm test
+ @jobpilot/core:test            Tests  57 passed (57)
+ @jobpilot/render:test          Tests  25 passed (25)
+ @jobpilot/sources:test         Tests  34 passed (34)
+ @jobpilot/llm:test             Tests  58 passed (58)
+ @jobpilot/apply:test           Tests  73 passed (73)
+ @jobpilot/autopilot:test       Tests  24 passed | 1 skipped (25)
+ @jobpilot/web:test             Tests  64 passed (64)
+ @jobpilot/db:test              Tests  115 passed (115)
+TEST_EXIT=0
+```
+
+### Limits
+
+- This gate changes documentation only; no production code, test or assertion was
+  touched, and the suite above is the proof that it stayed that way.
+- Claims about deployed behaviour (GHCR publication in `deploy.yml`, the Dockerfile
+  targets) were checked against the files, not by running a deployment.
+
+## Gate 53: the sign-in lockout DoS is already closed, re-proved
+
+The request was to add per-address and per-(email, address) throttling so the account
+lock a stranger can trigger with five guesses stays the last resort. That work landed in
+gates 41, 47 and 49. This gate checks the delivered behaviour against the claim instead
+of rebuilding it, and records the proof.
+
+### GATES LEDGER
+
+| Gate # | Sub-Task Name | Observable Outcome | Expected Proof | Status |
+|---|---|---|---|---|
+| 53.1 | One address cannot lock an owner out | Five wrong passwords from one address leave the account usable | db test: 3 `WRONG_PASSWORD`, 2 `THROTTLED`; owner signing in from another address gets `OK` | [MET] |
+| 53.2 | A refused attempt costs nothing | The refusal happens before the password check and writes no row | db test: `loginAttempt` count for the account is exactly `LOGIN_FAILURE_IP_LIMIT` (3) after the burst | [MET] |
+| 53.3 | The pair limit sits below the account limit | One address can never reach five failures on one account | `packages/core/src/auth-policy.ts`: `LOGIN_FAILURE_IP_LIMIT = 3` < `LOGIN_FAILURE_LIMIT = 5`; `loginThrottleScope` is consulted before the account count in `signInWithPassword` | [MET] |
+| 53.4 | Spraying is bounded per address | One address trying many accounts is refused | db test: the eleventh attempt from that address returns `THROTTLED`/`IP_TOTAL` (`LOGIN_FAILURE_IP_TOTAL_LIMIT = 10`) | [MET] |
+| 53.5 | The account lock is still the last resort | Failures spread over many addresses still lock | db test: five failures, one per address → `LOCKED` on the next attempt | [MET] |
+| 53.6 | A parallel burst cannot exceed the cap | Twelve simultaneous attempts are serialized, not all checked | db test: 3 checked, 9 `THROTTLED`, account count 3, owner still signs in | [MET] |
+| 53.7 | The login path actually supplies the address | The throttle sees a real key, not `null` | `apps/web/src/auth.ts` `authorize` → `signInWithPassword({ email, password, ip: clientIp(request) })` | [MET] |
+| 53.8 | Existing gates green | lint, typecheck, full unit suite | real output below | [MET] |
+
+### Why no production code changed
+
+The protection the request describes is in place, in the order the request asks for:
+
+- `signInWithPassword` (`packages/db/src/index.ts`) takes an advisory lock per address and
+  per email, counts `(email, ip)` failures and `ip` failures inside one transaction, and
+  returns `THROTTLED` before the password is verified or the account counter is read.
+- Only an attempt that was actually verified writes a row, so a refused guess cannot
+  advance the account's five-failure count.
+- `isLoginLocked` is consulted after the pair and address checks, which is what leaves the
+  account lock reachable only by failures no single address explains.
+
+Adding a second layer on top would duplicate those counters, not strengthen them.
+
+### Residual limits, stated rather than hidden
+
+- A distributed attacker with five addresses, one guess each, can still spend the account
+  cap. That is the deliberate trade: the cap is the only thing that bounds an attack no
+  single address explains, so it has to remain reachable.
+- The address comes from `x-forwarded-for` / `x-real-ip` (`apps/web/src/lib/client-ip.ts`).
+  That is trustworthy only behind a proxy that overwrites the header; a client that can
+  set its own can rotate the key and reach the account cap; without a header the address
+  dimension is absent and the account cap alone bounds the guesses, as gate 47 records.
+
+### Evidence
+
+```
+$ cd packages/db && pnpm exec vitest run test/loginThrottle.test.ts
+ ✓ test/loginThrottle.test.ts (11 tests) 5151ms
+   ✓ gate 49: two tenants at sign-in, one address and one account > five wrong passwords from one address cannot lock the owner out  2236ms
+   ✓ gate 41: one address cannot spend an account's failure budget > cannot exceed the per-address limit under parallel attempts  2268ms
+ Test Files  1 passed (1)
+      Tests  11 passed (11)
+```
+
+```
+$ pnpm lint
+LINT_EXIT=0
+$ pnpm typecheck
+TSC_EXIT=0
+$ pnpm test
+ @jobpilot/core:test            Tests  57 passed (57)
+ @jobpilot/render:test          Tests  25 passed (25)
+ @jobpilot/sources:test         Tests  34 passed (34)
+ @jobpilot/llm:test             Tests  58 passed (58)
+ @jobpilot/apply:test           Tests  73 passed (73)
+ @jobpilot/autopilot:test       Tests  24 passed | 1 skipped (25)
+ @jobpilot/web:test             Tests  64 passed (64)
+ @jobpilot/db:test              Tests  115 passed (115)
+TEST_EXIT=0
+```
